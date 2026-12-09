@@ -8,31 +8,17 @@ import uuid
 import pytest
 from conftest import commit, run_git
 from google.api_core import exceptions as gcs_exceptions
-from google.cloud import storage
 
 from git_gcs import gcs
 
-pytestmark = pytest.mark.skipif(
-    "STORAGE_EMULATOR_HOST" not in os.environ, reason="needs a fake GCS server, see `make fake-gcs`"
-)
-
-BUCKET = "git-remote-gcs-test"
-
-
-@pytest.fixture(scope="module")
-def bucket():
-    client = storage.Client()
-    try:
-        return client.create_bucket(BUCKET)
-    except gcs_exceptions.Conflict:
-        return client.bucket(BUCKET)
+pytestmark = pytest.mark.integration
 
 
 @pytest.fixture
-def uri(bucket, git_env, monkeypatch) -> str:
+def uri(bucket, run_prefix, git_env, monkeypatch) -> str:
     # git looks up git-remote-gcs on PATH, use the one installed in this venv
     monkeypatch.setenv("PATH", f"{os.path.dirname(sys.executable)}{os.pathsep}{os.environ['PATH']}")
-    return f"gcs://{BUCKET}/{uuid.uuid4().hex}"
+    return f"gcs://{bucket.name}/{run_prefix}/{uuid.uuid4().hex}"
 
 
 @pytest.fixture
@@ -103,14 +89,28 @@ def test_protected_branch(work_dir, uri):
     assert _remote_refs(work_dir) == {"refs/heads/main": sha}
 
 
-def test_lock_is_exclusive(bucket):
+def test_lock_is_exclusive(bucket, run_prefix):
     # The unit tests rely on FakeBucket behaving like GCS here, so check it against the API.
     # Releasing a lock that someone else took over is only covered by the unit tests:
     # fake-gcs-server (1.56) ignores ifGenerationMatch on delete, real GCS does not.
-    repo = gcs.Repo(bucket=bucket, prefix=uuid.uuid4().hex)
+    repo = gcs.Repo(bucket=bucket, prefix=f"{run_prefix}/lock")
     lock = gcs.acquire_lock(repo, "refs/heads/main", ttl=60)
     assert lock is not None
     assert gcs.acquire_lock(repo, "refs/heads/main", ttl=60) is None
 
     gcs.release_lock(repo, lock)
     assert gcs.acquire_lock(repo, "refs/heads/main", ttl=60) is not None
+
+
+@pytest.mark.real_gcs_only
+def test_delete_precondition_enforced(bucket, run_prefix):
+    # Lock-takeover safety (spec §10 layer 3): deleting with a stale generation must fail,
+    # or a concurrent writer could delete bundles it never saw.
+    blob = bucket.blob(f"{run_prefix}/delete-precondition")
+    blob.upload_from_string("probe")
+    blob.reload()
+
+    with pytest.raises(gcs_exceptions.PreconditionFailed):
+        blob.delete(if_generation_match=blob.generation + 1)
+
+    blob.delete(if_generation_match=blob.generation)

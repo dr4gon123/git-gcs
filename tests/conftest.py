@@ -1,18 +1,57 @@
 # pyright: basic
 
 import itertools
+import os
 import subprocess
+import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 from google.api_core import exceptions as gcs_exceptions
+from google.cloud import storage
 
 from git_gcs import gcs
 from git_gcs.infra import Config
 
 _generations = itertools.count(1)
+
+# Integration targets (spec §8): STORAGE_EMULATOR_HOST selects the fake-gcs-server,
+# GIT_GCS_TEST_BUCKET real GCS (never creating the bucket); with neither set the
+# integration tests are skipped.
+EMULATOR_ENV = "STORAGE_EMULATOR_HOST"
+TEST_BUCKET_ENV = "GIT_GCS_TEST_BUCKET"
+TEST_PROJECT_ENV = "GIT_GCS_TEST_PROJECT"
+DEFAULT_TEST_PROJECT = "git-gcs"
+FAKE_BUCKET = "git-remote-gcs-test"
+NO_TARGET_SKIP_REASON = (
+    "needs an integration target: set STORAGE_EMULATOR_HOST (fake) or GIT_GCS_TEST_BUCKET (real GCS)"
+)
+REAL_ONLY_SKIP_REASON = "fake-gcs-server ignores delete-time if_generation_match"
+
+
+def integration_target() -> str | None:
+    """The integration target selected by the environment: "fake", "real" or None."""
+    if os.environ.get(EMULATOR_ENV):
+        return "fake"
+    if os.environ.get(TEST_BUCKET_ENV):
+        return "real"
+    return None
+
+
+def pytest_collection_modifyitems(config, items):
+    # Green policy (spec §10): integration tests need a target env var, and real-only
+    # tests skip visibly on the fake target (and without any) with the documented reason.
+    target = integration_target()
+    skip_no_target = pytest.mark.skip(reason=NO_TARGET_SKIP_REASON)
+    skip_real_only = pytest.mark.skip(reason=REAL_ONLY_SKIP_REASON)
+    for item in items:
+        if item.get_closest_marker("real_gcs_only"):
+            if target != "real":
+                item.add_marker(skip_real_only)
+        elif target is None and item.get_closest_marker("integration"):
+            item.add_marker(skip_no_target)
 
 
 @dataclass
@@ -96,6 +135,43 @@ def repo() -> gcs.Repo:
 @pytest.fixture
 def conf() -> Config:
     return Config(verbose=False, lock_ttl=60)
+
+
+def _purge_prefix(bucket, prefix: str) -> None:
+    """Best-effort teardown: delete every blob under `prefix`, ignoring API errors."""
+    try:
+        blobs = list(bucket.list_blobs(prefix=prefix))
+    except gcs_exceptions.GoogleAPIError:
+        return
+    for blob in blobs:
+        try:
+            blob.delete()
+        except gcs_exceptions.GoogleAPIError:
+            continue
+
+
+@pytest.fixture(scope="session")
+def bucket() -> storage.Bucket:
+    target = integration_target()
+    if target is None:
+        pytest.skip(NO_TARGET_SKIP_REASON)
+    if target == "real":
+        # the scratch bucket is pre-provisioned, never create it (spec §10)
+        project = os.environ.get(TEST_PROJECT_ENV, DEFAULT_TEST_PROJECT)
+        return storage.Client(project=project).bucket(os.environ[TEST_BUCKET_ENV])
+    client = storage.Client()
+    try:
+        return client.create_bucket(FAKE_BUCKET)
+    except gcs_exceptions.Conflict:
+        return client.bucket(FAKE_BUCKET)
+
+
+@pytest.fixture(scope="session")
+def run_prefix(bucket) -> str:
+    """Per-run UUID prefix isolating this run in the shared bucket, purged on teardown."""
+    prefix = uuid.uuid4().hex
+    yield prefix
+    _purge_prefix(bucket, prefix)
 
 
 def run_git(cwd: Path, *args: str) -> str:
