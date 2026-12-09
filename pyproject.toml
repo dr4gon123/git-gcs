@@ -58,5 +58,12 @@ version_file = "src/git_gcs/_version.py"
 line-length = 111
 extend-exclude = ["src/git_gcs/_version.py"]
 
+[tool.pytest.ini_options]
+addopts = "-ra"
+markers = [
+    "integration: needs a GCS target, skipped without STORAGE_EMULATOR_HOST or GIT_GCS_TEST_BUCKET",
+    "real_gcs_only: needs real GCS, skipped elsewhere (fake-gcs-server ignores delete-time if_generation_match)",
+]
+
 [tool.basedpyright]
 reportUnusedCallResult = false
