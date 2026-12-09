@@ -127,11 +127,33 @@ def list_ref_bundles(repo: Repo, ref: str) -> list[Bundle]:
 
 
 def pick_newest(bundles: list[Bundle]) -> Bundle:
+    """Newest bundle by updated — the fork tie-breaker for pick_head, nothing else."""
     return max(bundles, key=lambda b: b.updated)
 
 
+def head_bundles(bundles: list[Bundle]) -> list[Bundle]:
+    """Bundles whose tip no delta on the ref uses as a base — the structural heads.
+
+    Bundles sharing one tip are one head, not a fork: a full-of-head plus a delta ending at it
+    (e.g. a mid-compaction leftover) reconstruct the same head.
+    """
+    bases = {b.base for b in bundles if b.kind == "delta"}
+    return [b for b in bundles if b.sha not in bases]
+
+
+def pick_head(bundles: list[Bundle]) -> Bundle | None:
+    """A ref's head: the tip no delta uses as a base; on a fork (>= 2 heads) pick_newest decides."""
+    if heads := head_bundles(bundles):
+        return pick_newest(heads)
+    return None  # unreachable for real data: a base/tip cycle would be needed to hide every head
+
+
 def list_refs(repo: Repo) -> dict[str, str]:
-    return {ref: pick_newest(bundles).sha for ref, bundles in sorted(list_all_bundles(repo).items())}
+    refs = {}
+    for ref, bundles in sorted(list_all_bundles(repo).items()):
+        if head := pick_head(bundles):
+            refs[ref] = head.sha
+    return refs
 
 
 def get_head(repo: Repo) -> str | None:

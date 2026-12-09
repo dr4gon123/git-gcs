@@ -84,12 +84,46 @@ def test_non_bundle_keys_are_excluded(repo):
     assert gcs.list_all_bundles(repo) == {}
 
 
-def test_list_refs_picks_newest_bundle(repo):
-    repo.bucket.blob(f"my-repo/refs/heads/main/{SHA_B}.bundle").upload_from_string("old")
-    _age_object(repo, f"my-repo/refs/heads/main/{SHA_B}.bundle", 10)
-    repo.bucket.blob(f"my-repo/refs/heads/main/{SHA_A}.bundle").upload_from_string("new")
+def test_list_refs_single_full_is_head(repo):
+    _plant(repo, "refs/heads/main", SHA_A)
 
     assert gcs.list_refs(repo) == {"refs/heads/main": SHA_A}
+
+
+def test_list_refs_head_is_chain_tip_not_newest(repo):
+    ref = "refs/heads/main"
+    _plant(repo, ref, SHA_C, base=SHA_B)  # uploaded first: the oldest object on the ref
+    _plant(repo, ref, SHA_A)
+    _plant(repo, ref, SHA_B, base=SHA_A)  # the newest object
+
+    assert gcs.list_refs(repo) == {ref: SHA_C}
+
+
+def test_list_refs_fork_tie_break_picks_newest(repo):
+    ref = "refs/heads/main"
+    _plant(repo, ref, SHA_A)
+    _plant(repo, ref, SHA_B, base=SHA_A)  # head SHA_B: an old chain, e.g. after a crash mid-delete
+    _plant(repo, ref, SHA_D)  # head SHA_D: a freshly reset full, the newest object
+
+    assert gcs.list_refs(repo) == {ref: SHA_D}
+
+
+def test_list_refs_fork_tie_break_is_by_updated_not_tip(repo):
+    ref = "refs/heads/main"
+    _plant(repo, ref, SHA_D)  # head SHA_D, but the oldest object
+    _plant(repo, ref, SHA_A)
+    _plant(repo, ref, SHA_B, base=SHA_A)  # head SHA_B, landed last
+
+    assert gcs.list_refs(repo) == {ref: SHA_B}
+
+
+def test_list_refs_full_of_head_is_not_a_fork(repo):
+    ref = "refs/heads/main"
+    _plant(repo, ref, SHA_A)
+    _plant(repo, ref, SHA_B, base=SHA_A)
+    _plant(repo, ref, SHA_B)  # mid-compaction: a full of the head, its links not yet deleted
+
+    assert gcs.list_refs(repo) == {ref: SHA_B}
 
 
 def test_list_ref_bundles_ignores_nested_ref(repo):
