@@ -1,7 +1,8 @@
 """
 Storage layout in GCS:
     <prefix>/HEAD                              - contains the default branch ref
-    <prefix>/<ref>/<sha>.bundle                - git bundle for a ref, e.g. refs/heads/main
+    <prefix>/<ref>/<sha>.bundle                - full bundle (chain root) for a ref, e.g. refs/heads/main
+    <prefix>/<ref>/<base>-<sha>.bundle         - delta bundle (chain link), base is its prerequisite
     <prefix>/<ref>/LOCK.lock                   - lock for concurrent push protection
     <prefix>/<ref>/PROTECTED                   - marker for protected branches
 """
@@ -15,6 +16,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 
 from google.api_core import exceptions as gcs_exceptions
 from google.cloud import storage
@@ -22,6 +24,7 @@ from google.cloud import storage
 logger = logging.getLogger(__name__)
 
 SHA_RE = re.compile(r"[0-9a-f]{40}")
+BUNDLE_KEY_RE = re.compile(r"^([0-9a-f]{40})(?:-([0-9a-f]{40}))?\.bundle$")
 LOCK_NAME = "LOCK.lock"
 PROTECTED_NAME = "PROTECTED"
 
@@ -47,7 +50,9 @@ class Repo:
 @dataclass(frozen=True)
 class Bundle:
     ref: str
-    sha: str
+    sha: str  # the tip
+    kind: Literal["full", "delta"]
+    base: str | None  # fulls are chain roots (base=None), deltas extend their base
     key: str
     updated: datetime
 
@@ -92,10 +97,19 @@ def _rel(repo: Repo, key: str) -> str:
 
 def _parse_bundle(repo: Repo, blob: storage.Blob) -> Bundle | None:
     ref, _, filename = _rel(repo, blob.name).rpartition("/")
-    sha = filename.removesuffix(".bundle")
-    if not filename.endswith(".bundle") or not SHA_RE.fullmatch(sha) or not is_valid_ref(ref):
+    match = BUNDLE_KEY_RE.fullmatch(filename) if is_valid_ref(ref) else None
+    if not match:
         return None
-    return Bundle(ref=ref, sha=sha, key=blob.name, updated=blob.updated)
+    # <base>-<tip>.bundle: the delta's sha is its tip; a full key has no base group
+    base = match.group(1) if match.group(2) else None
+    return Bundle(
+        ref=ref,
+        sha=match.group(2) or match.group(1),
+        kind="delta" if base else "full",
+        base=base,
+        key=blob.name,
+        updated=blob.updated,
+    )
 
 
 def list_all_bundles(repo: Repo) -> dict[str, list[Bundle]]:
@@ -113,11 +127,73 @@ def list_ref_bundles(repo: Repo, ref: str) -> list[Bundle]:
 
 
 def pick_newest(bundles: list[Bundle]) -> Bundle:
+    """Newest bundle by updated — the fork tie-breaker for pick_head, nothing else."""
     return max(bundles, key=lambda b: b.updated)
 
 
+def head_bundles(bundles: list[Bundle]) -> list[Bundle]:
+    """Bundles whose tip no delta on the ref uses as a base — the structural heads.
+
+    Bundles sharing one tip are one head, not a fork: a full-of-head plus a delta ending at it
+    (e.g. a mid-compaction leftover) reconstruct the same head.
+    """
+    bases = {b.base for b in bundles if b.kind == "delta"}
+    return [b for b in bundles if b.sha not in bases]
+
+
+def pick_head(bundles: list[Bundle]) -> Bundle | None:
+    """A ref's head: the tip no delta uses as a base; on a fork (>= 2 heads) pick_newest decides."""
+    if heads := head_bundles(bundles):
+        return pick_newest(heads)
+    return None  # unreachable for real data: a base/tip cycle would be needed to hide every head
+
+
+def bundle_chain(bundles: list[Bundle], tip: str) -> list[Bundle]:
+    """The chain ending at tip, walked back to its root full and returned oldest bundle first.
+
+    Each step prefers a full of the tip, then a delta whose base the ref provides; a gap ends the
+    walk with the delta whose base is missing included. A tip no bundle provides yields [].
+    """
+    by_tip: dict[str, list[Bundle]] = {}
+    for bundle in bundles:
+        by_tip.setdefault(bundle.sha, []).append(bundle)
+    chain: list[Bundle] = []
+    seen: set[str] = set()
+    while tip not in seen and tip in by_tip:
+        seen.add(tip)
+        candidates = by_tip[tip]
+        link = (
+            next((b for b in candidates if b.kind == "full"), None)  # a chain root ends the walk
+            or next((b for b in candidates if b.kind == "delta" and b.base in by_tip), None)  # provided link
+            or next((b for b in candidates if b.kind == "delta"), None)  # else the gap itself, walk ends
+        )
+        if link is None:
+            break
+        chain.append(link)
+        if link.kind == "delta":
+            tip = link.base
+    chain.reverse()
+    return chain
+
+
+def chain_gaps(bundles: list[Bundle]) -> list[Bundle]:
+    """Deltas whose base no bundle on the ref provides — a broken chain (glossary: gap)."""
+    tips = {b.sha for b in bundles}
+    return [b for b in bundles if b.kind == "delta" and b.base not in tips]
+
+
+def chain_garbage(bundles: list[Bundle]) -> list[Bundle]:
+    """Bundles on no head's chain (glossary: garbage) — invisible to clients, safe to delete."""
+    reachable = {b.key for head in head_bundles(bundles) for b in bundle_chain(bundles, head.sha)}
+    return [b for b in bundles if b.key not in reachable]
+
+
 def list_refs(repo: Repo) -> dict[str, str]:
-    return {ref: pick_newest(bundles).sha for ref, bundles in sorted(list_all_bundles(repo).items())}
+    refs = {}
+    for ref, bundles in sorted(list_all_bundles(repo).items()):
+        if head := pick_head(bundles):
+            refs[ref] = head.sha
+    return refs
 
 
 def get_head(repo: Repo) -> str | None:
