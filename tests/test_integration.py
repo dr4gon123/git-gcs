@@ -134,6 +134,45 @@ def test_protected_branch(work_dir, uri):
     assert _remote_refs(work_dir) == {"refs/heads/main": sha}
 
 
+def test_compact_then_clone(work_dir, uri, repo, tmp_path):
+    commit(work_dir, "a")
+    run_git(work_dir, "push", "-q", "origin", "main")
+    second = commit(work_dir, "b")
+    run_git(work_dir, "push", "-q", "origin", "main")
+    run_git(tmp_path, "clone", "-q", uri, "early")  # a client stuck on the old head
+    third = commit(work_dir, "c")
+    run_git(work_dir, "push", "-q", "origin", "main")
+
+    subprocess.run(["git-gcs", "compact", uri], cwd=work_dir, check=True, capture_output=True)
+
+    # the chain collapsed to one full of the head: a fetching client can only download that full
+    bundles = gcs.list_ref_bundles(repo, "refs/heads/main")
+    assert [(b.kind, b.sha) for b in bundles] == [("full", third)]
+
+    run_git(tmp_path, "clone", "-q", uri, "fresh")  # fresh clone: fetch prefers the full
+    assert run_git(tmp_path / "fresh", "rev-parse", "HEAD") == third
+
+    run_git(tmp_path / "early", "fetch", "-q", "origin")  # stale client: downloads the full of the head
+    assert run_git(tmp_path / "early", "rev-parse", "origin/main") == third
+
+
+def test_clone_fanout_bounded_by_max_chain(work_dir, uri, repo, tmp_path, monkeypatch):
+    # auto-compaction keeps the delta count under the threshold, bounding a fresh clone's
+    # fan-out at GIT_REMOTE_GCS_MAX_CHAIN + 1 downloads per ref (spec §5)
+    monkeypatch.setenv("GIT_REMOTE_GCS_MAX_CHAIN", "2")
+    shas = [commit(work_dir, n) for n in "abcd"]
+    for sha in shas:
+        run_git(work_dir, "push", "-q", "origin", "main")
+
+    bundles = gcs.list_ref_bundles(repo, "refs/heads/main")
+    chain = gcs.bundle_chain(bundles, gcs.list_refs(repo)["refs/heads/main"])
+    assert len(chain) <= 3  # MAX_CHAIN + 1
+    assert len([b for b in bundles if b.kind == "delta"]) < 2
+
+    run_git(tmp_path, "clone", "-q", uri, "clone")
+    assert run_git(tmp_path / "clone", "rev-parse", "HEAD") == shas[-1]
+
+
 def test_lock_is_exclusive(bucket, run_prefix):
     # The unit tests rely on FakeBucket behaving like GCS here, so check it against the API.
     # Releasing a lock that someone else took over is only covered by the unit tests:
