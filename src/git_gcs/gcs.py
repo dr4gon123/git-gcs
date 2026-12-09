@@ -55,6 +55,7 @@ class Bundle:
     base: str | None  # fulls are chain roots (base=None), deltas extend their base
     key: str
     updated: datetime
+    size: int  # object size in bytes
 
 
 @dataclass(frozen=True)
@@ -109,6 +110,7 @@ def _parse_bundle(repo: Repo, blob: storage.Blob) -> Bundle | None:
         base=base,
         key=blob.name,
         updated=blob.updated,
+        size=blob.size or 0,
     )
 
 
