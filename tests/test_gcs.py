@@ -233,11 +233,23 @@ def test_chain_garbage_keeps_fork_loser_chains(repo):
 
 def test_list_ref_bundles_ignores_nested_ref(repo):
     repo.bucket.blob(f"my-repo/refs/heads/foo/{SHA_A}.bundle").upload_from_string("")
+    repo.bucket.blob(f"my-repo/refs/heads/foo/{SHA_A}-{SHA_C}.bundle").upload_from_string("")
     repo.bucket.blob(f"my-repo/refs/heads/foo/bar/{SHA_B}.bundle").upload_from_string("")
 
     gcs.delete_ref(repo, "refs/heads/foo")
 
     assert gcs.list_refs(repo) == {"refs/heads/foo/bar": SHA_B}
+
+
+def test_delete_ref_removes_full_and_delta_bundles(repo):
+    ref = "refs/heads/main"
+    _plant(repo, ref, SHA_A)
+    _plant(repo, ref, SHA_B, base=SHA_A)
+    _plant(repo, ref, SHA_C, base=SHA_B)
+
+    gcs.delete_ref(repo, ref)
+
+    assert gcs.list_all_bundles(repo) == {}
 
 
 def test_fresh_lock_blocks(repo):
