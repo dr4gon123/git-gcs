@@ -1,6 +1,7 @@
 # pyright: basic
 
 import io
+import subprocess
 from datetime import timedelta
 
 import pytest
@@ -141,6 +142,41 @@ def test_push_blocked_by_fresh_lock(repo, conf, work_dir):
     status = _push(repo, conf, "refs/heads/main:refs/heads/main")
     assert status.startswith('error refs/heads/main "failed to acquire ref lock')
     assert "\n" not in status
+
+
+def test_push_bare_sha_refspec(repo, conf, work_dir):
+    sha = commit(work_dir, "a")
+
+    assert _push(repo, conf, f"{sha}:refs/heads/x") == "ok refs/heads/x"
+    assert gcs.list_refs(repo) == {"refs/heads/x": sha}
+
+
+def test_push_cleans_up_temp_refs(repo, conf, work_dir):
+    commit(work_dir, "a")
+    assert _push(repo, conf, "refs/heads/main:refs/heads/main") == "ok refs/heads/main"
+    commit(work_dir, "b")
+    assert _push(repo, conf, "refs/heads/main:refs/heads/main") == "ok refs/heads/main"
+    run_git(work_dir, "checkout", "-q", "--orphan", "other")
+    commit(work_dir, "c")
+    assert _push(repo, conf, "+refs/heads/other:refs/heads/main") == "ok refs/heads/main"
+
+    # the pinned temp ref (refs/gcs-temp/push-<uuid>) never outlives the push, any outcome
+    assert run_git(work_dir, "for-each-ref", "refs/gcs-temp") == ""
+
+
+def test_push_cleans_up_temp_refs_after_bundle_failure(repo, conf, work_dir, monkeypatch):
+    real_git = remote.git
+
+    def failing_git(*args):
+        if args[:2] == ("bundle", "create"):
+            raise subprocess.CalledProcessError(128, "git bundle create")
+        return real_git(*args)
+
+    monkeypatch.setattr(remote, "git", failing_git)
+    commit(work_dir, "a")
+
+    assert _push(repo, conf, "refs/heads/main:refs/heads/main").startswith("error")
+    assert run_git(work_dir, "for-each-ref", "refs/gcs-temp") == ""
 
 
 def test_push_fails_if_lock_lost_during_upload(repo, conf, work_dir, monkeypatch):

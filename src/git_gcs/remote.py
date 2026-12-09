@@ -128,26 +128,32 @@ def check_push_allowed(repo: gcs.Repo, dst: str, sha: str, force: bool) -> None:
 def push_ref(repo: gcs.Repo, conf: Config, src: str, dst: str, force: bool) -> None:
     sha = git("rev-parse", "--verify", src)
     logger.debug("pushing %s -> %s (%s)", src, dst, sha)
-    with tempfile.TemporaryDirectory() as tmpdir:
-        # Bundle before locking: it does not depend on remote state and is the slow part for big repos.
-        # SUGGESTION: incremental bundles (with the remote sha as prerequisite) instead of full history
-        bundle_path = Path(tmpdir) / f"{sha}.bundle"
-        git("bundle", "create", str(bundle_path), src)
+    # Pin the tip before bundling: bundle create refuses bare-SHA positive ends, and the branch
+    # could move between rev-parse and bundling (the bundle must match the sha in its key).
+    pin = f"refs/gcs-temp/push-{uuid.uuid4().hex}"
+    git("update-ref", pin, sha)
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # Bundle before locking: it does not depend on remote state and is the slow part for big repos.
+            bundle_path = Path(tmpdir) / f"{sha}.bundle"
+            git("bundle", "create", str(bundle_path), pin)
 
-        with gcs.ref_lock(repo, dst, conf.lock_ttl) as lock:
-            # Checked under the lock, otherwise two concurrent pushes both pass and the second one wins.
-            check_push_allowed(repo, dst, sha, force)
-            old_bundles = gcs.list_ref_bundles(repo, dst)
-            new_key = gcs.upload_bundle(repo, dst, sha, bundle_path)
-            if not gcs.holds_lock(repo, lock):
-                raise gcs.RefLockError(
-                    f"lock expired during upload (ttl {conf.lock_ttl}s), keeping old bundles"
-                )
-            for bundle in old_bundles:
-                if bundle.key != new_key:
-                    gcs.delete_blob(repo, bundle.key)
-            if gcs.get_head(repo) is None:
-                gcs.set_head(repo, dst)
+            with gcs.ref_lock(repo, dst, conf.lock_ttl) as lock:
+                # Checked under the lock, otherwise two concurrent pushes both pass and the second one wins.
+                check_push_allowed(repo, dst, sha, force)
+                old_bundles = gcs.list_ref_bundles(repo, dst)
+                new_key = gcs.upload_bundle(repo, dst, sha, bundle_path)
+                if not gcs.holds_lock(repo, lock):
+                    raise gcs.RefLockError(
+                        f"lock expired during upload (ttl {conf.lock_ttl}s), keeping old bundles"
+                    )
+                for bundle in old_bundles:
+                    if bundle.key != new_key:
+                        gcs.delete_blob(repo, bundle.key)
+                if gcs.get_head(repo) is None:
+                    gcs.set_head(repo, dst)
+    finally:
+        git("update-ref", "-d", pin)  # no-op if the pin was never created
 
 
 def delete_remote_ref(repo: gcs.Repo, conf: Config, dst: str) -> None:
