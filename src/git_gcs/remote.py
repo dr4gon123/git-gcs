@@ -126,6 +126,14 @@ def _bundle_full(tmpdir: Path, pin: str, sha: str) -> Path:
     return path
 
 
+def _reaches_chain_limit(bundles: list[gcs.Bundle], max_chain: int) -> bool:
+    """Whether one more delta would reach the auto-compaction threshold (spec §5, §8).
+
+    The metric is the ref's delta count; max_chain <= 0 disables auto-compaction.
+    """
+    return max_chain > 0 and sum(1 for b in bundles if b.kind == "delta") + 1 >= max_chain
+
+
 def push_ref(repo: gcs.Repo, conf: Config, src: str, dst: str, force: bool) -> None:
     sha = git("rev-parse", "--verify", src)
     logger.debug("pushing %s -> %s (%s)", src, dst, sha)
@@ -136,10 +144,18 @@ def push_ref(repo: gcs.Repo, conf: Config, src: str, dst: str, force: bool) -> N
     try:
         with tempfile.TemporaryDirectory() as tmpdir:
             # Fulls are the slow part and do not depend on remote state: build one pre-lock when the
-            # push can already tell it will reset the chain (force or new branch). Deltas need the
-            # confirmed head and are tiny, so they are bundled under the lock. Reads need no lock.
-            pre_head = gcs.pick_head(gcs.list_ref_bundles(repo, dst))
-            full = _bundle_full(tmpdir, pin, sha) if force or pre_head is None else None
+            # push can already tell it will need one — a chain reset (force, new branch) or an
+            # auto-compaction (fast-forward that would reach the chain limit; spec §3 step 3, §5).
+            # One build serves both. Deltas need the confirmed head and are tiny, so they are
+            # bundled under the lock. Reads need no lock.
+            pre_bundles = gcs.list_ref_bundles(repo, dst)
+            pre_head = gcs.pick_head(pre_bundles)
+            if force or pre_head is None:
+                full = _bundle_full(tmpdir, pin, sha)
+            elif _reaches_chain_limit(pre_bundles, conf.max_chain) and is_ancestor(pre_head.sha, sha):
+                full = _bundle_full(tmpdir, pin, sha)  # speculative: the push may become the compaction
+            else:
+                full = None
 
             with gcs.ref_lock(repo, dst, conf.lock_ttl) as lock:
                 # Classified under the lock, otherwise two concurrent pushes both pass and the second wins.
@@ -155,9 +171,19 @@ def push_ref(repo: gcs.Repo, conf: Config, src: str, dst: str, force: bool) -> N
                 if head and not force and not is_ancestor(head, sha):
                     raise PushRejectedError("non-fast-forward update, use --force to override")
                 dst_bundles = bundles.get(dst, [])
-                if head is None or force or gcs.chain_gaps(dst_bundles):
-                    # full reset: upload a fresh full, then wipe the rest of the old chain. The pre-lock
-                    # read cannot always predict a reset (self-heal, state changed under us) — rebuild.
+                # A fast-forward whose speculative full exists and whose threshold still holds
+                # against the fresh listing becomes the compaction itself (spec §3 step 6b, §5):
+                # the same upload-then-delete as a reset, but no delta is uploaded at all. A stale
+                # guess (the chain changed under us) falls through to the normal delta push.
+                if (
+                    head is None
+                    or force
+                    or gcs.chain_gaps(dst_bundles)
+                    or (full is not None and _reaches_chain_limit(dst_bundles, conf.max_chain))
+                ):
+                    # full reset or auto-compaction: upload a full, then wipe the rest of the old
+                    # chain. The pre-lock read cannot always predict a reset (self-heal, state
+                    # changed under us) — rebuild when no full was built pre-lock.
                     if full is None:
                         full = _bundle_full(tmpdir, pin, sha)
                     new_key = gcs.upload_bundle(repo, dst, sha, full)

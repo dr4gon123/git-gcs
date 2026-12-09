@@ -8,6 +8,7 @@ import pytest
 from conftest import commit, run_git
 
 from git_gcs import gcs, remote
+from git_gcs.infra import Config
 
 URI = "gcs://bucket/my-repo"
 
@@ -267,6 +268,97 @@ def test_push_fast_forward_appends_delta(repo, conf, work_dir):
     assert (bundles[second].kind, bundles[second].base) == ("delta", first)
     # append-only: exactly the delta link was added, nothing deleted
     assert set(repo.bucket.objects) == before | {repo.key("refs/heads/main", f"{first}-{second}.bundle")}
+
+
+def test_push_at_chain_threshold_becomes_compaction(repo, work_dir, monkeypatch):
+    conf = Config(verbose=False, lock_ttl=60, max_chain=3)
+    shas = []
+    for n in "abc":
+        shas.append(commit(work_dir, n))
+        _push(repo, conf, "refs/heads/main:refs/heads/main")
+    first, second, third = shas
+    assert {(b.kind, b.sha) for b in _ref_bundles(repo, "refs/heads/main")} == {
+        ("full", first),
+        ("delta", second),
+        ("delta", third),
+    }
+    uploads = _record_uploads(monkeypatch)
+    fourth = commit(work_dir, "d")
+
+    assert _push(repo, conf, "refs/heads/main:refs/heads/main") == "ok refs/heads/main"
+
+    # the push that would reach the threshold IS the compaction (spec §5): one full uploaded,
+    # no delta at all, the entire old chain deleted
+    assert uploads == [("refs/heads/main", fourth, None)]
+    assert [(b.kind, b.sha) for b in _ref_bundles(repo, "refs/heads/main")] == [("full", fourth)]
+    assert gcs.list_refs(repo) == {"refs/heads/main": fourth}
+
+
+def test_push_one_below_threshold_appends_delta(repo, work_dir, monkeypatch):
+    conf = Config(verbose=False, lock_ttl=60, max_chain=3)
+    first = commit(work_dir, "a")
+    _push(repo, conf, "refs/heads/main:refs/heads/main")
+    second = commit(work_dir, "b")
+    _push(repo, conf, "refs/heads/main:refs/heads/main")
+    uploads = _record_uploads(monkeypatch)
+    third = commit(work_dir, "c")
+
+    assert _push(repo, conf, "refs/heads/main:refs/heads/main") == "ok refs/heads/main"
+
+    # one delta below the threshold: a plain delta append, no compaction
+    assert uploads == [("refs/heads/main", third, second)]
+    assert {(b.kind, b.sha) for b in _ref_bundles(repo, "refs/heads/main")} == {
+        ("full", first),
+        ("delta", second),
+        ("delta", third),
+    }
+
+
+def test_push_zero_max_chain_keeps_appending_deltas(repo, work_dir):
+    conf = Config(verbose=False, lock_ttl=60, max_chain=0)
+    shas = []
+    for n in "abcde":
+        shas.append(commit(work_dir, n))
+        _push(repo, conf, "refs/heads/main:refs/heads/main")
+
+    # 0 disables auto-compaction: deltas accumulate past any threshold
+    assert {(b.kind, b.sha) for b in _ref_bundles(repo, "refs/heads/main")} == {
+        ("full", shas[0]),
+        *[("delta", s) for s in shas[1:]],
+    }
+    assert gcs.list_refs(repo) == {"refs/heads/main": shas[-1]}
+
+
+def test_push_stale_compaction_guess_falls_back_to_delta(repo, work_dir, monkeypatch):
+    conf = Config(verbose=False, lock_ttl=60, max_chain=3)
+    shas = []
+    for n in "abc":
+        shas.append(commit(work_dir, n))
+        _push(repo, conf, "refs/heads/main:refs/heads/main")
+    third = shas[-1]
+    compacted = _bundle(work_dir, "compacted.bundle", "main")  # another client's full of the head
+    fourth = commit(work_dir, "d")
+
+    real_list = gcs.list_ref_bundles
+
+    def list_then_compact(r, ref):
+        # a concurrent client compacts right after our pre-lock read; we still see the stale listing
+        bundles = real_list(r, ref)
+        key = gcs.upload_bundle(r, ref, third, compacted)
+        for old in bundles:
+            if old.key != key:
+                gcs.delete_blob(r, old.key)
+        return bundles
+
+    monkeypatch.setattr(gcs, "list_ref_bundles", list_then_compact)
+
+    assert _push(repo, conf, "refs/heads/main:refs/heads/main") == "ok refs/heads/main"
+
+    # the stale guess fell back to a plain delta on top of the compacted chain
+    assert {(b.kind, b.sha) for b in _ref_bundles(repo, "refs/heads/main")} == {
+        ("full", third),
+        ("delta", fourth),
+    }
 
 
 def test_push_force_resets_chain(repo, conf, work_dir):
