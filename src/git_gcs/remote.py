@@ -11,6 +11,7 @@ import logging
 import subprocess
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 from typing import TextIO
 
@@ -45,6 +46,11 @@ def is_ancestor(ancestor: str, descendant: str) -> bool:
     return res.returncode == 0
 
 
+def has_object(sha: str) -> bool:
+    res = subprocess.run(["git", "cat-file", "-e", sha], capture_output=True, check=False)
+    return res.returncode == 0
+
+
 def to_one_line(ex: BaseException) -> str:
     # git reads one status line per ref; a multi-line message would break the protocol
     return " ".join(str(ex).split()) or type(ex).__name__
@@ -68,20 +74,45 @@ def list_cmd(repo: gcs.Repo) -> list[str]:
     return lines
 
 
-def fetch_ref(repo: gcs.Repo, ref: str, sha: str) -> None:
+def fetch_ref(repo: gcs.Repo, ref: str, sha: str, bundles: list[gcs.Bundle], uri: str) -> None:
+    """Make the objects for `sha` available locally; git updates the real refs after the batch."""
     if not gcs.is_valid_ref(ref) or not gcs.SHA_RE.fullmatch(sha):
         raise FetchError(f"refusing to fetch invalid ref '{ref}' ({sha})")
     logger.debug("fetching %s (%s)", ref, sha)
+    if has_object(sha):  # fast path: head present => the whole chain's history is present
+        return
+    chain = gcs.bundle_chain(bundles, sha)  # oldest -> newest; a full of the head beats the links
+    if not chain:  # e.g. a concurrent force push moved the head between listing and fetch
+        raise FetchError(f"chain for {ref} is broken at {sha}; run git-gcs doctor {uri}")
+    missing = next((i for i, link in enumerate(chain) if not has_object(link.sha)), len(chain))
+    needed = chain[missing:]  # object-based: history shared with other fetched refs skips for free
+
     with tempfile.TemporaryDirectory() as tmpdir:
-        bundle_path = Path(tmpdir) / f"{sha}.bundle"
+        paths: list[Path] = []
+        for link in needed:  # download oldest -> newest before applying anything
+            path = Path(tmpdir) / f"{link.sha}.bundle"
+            try:
+                gcs.download_blob(repo, link.key, path)
+            except gcs_exceptions.GoogleAPIError as ex:
+                raise FetchError(f"chain for {ref} is broken at {link.sha}; run git-gcs doctor {uri}") from ex
+            paths.append(path)
+
+        # The scratch ref makes the next link's verify connectedness walk pass (plain unbundle
+        # writes no refs; git >= 2.40 fails with "not connected" without one).
+        scratch = f"refs/gcs-temp/fetch-{uuid.uuid4().hex}"
         try:
-            gcs.download_bundle(repo, ref, sha, bundle_path)
-            git("bundle", "verify", str(bundle_path))
-            git("bundle", "unbundle", str(bundle_path))
-        except subprocess.CalledProcessError as ex:
-            raise FetchError(f"invalid bundle for {ref} ({sha}): {ex.stderr.strip()}") from ex
-        except gcs_exceptions.GoogleAPIError as ex:
-            raise FetchError(f"could not download bundle for {ref} ({sha})") from ex
+            for link, path in zip(needed, paths):  # strictly in order
+                try:
+                    git("bundle", "verify", str(path))
+                    git("bundle", "unbundle", str(path))
+                    git("update-ref", scratch, link.sha)
+                except subprocess.CalledProcessError as ex:
+                    logger.debug("fetch of %s failed", ref, exc_info=ex)
+                    raise FetchError(
+                        f"chain for {ref} is broken at {link.sha}; run git-gcs doctor {uri}"
+                    ) from ex
+        finally:
+            git("update-ref", "-d", scratch)  # no-op when the failure preceded the first link
 
 
 def check_push_allowed(repo: gcs.Repo, dst: str, sha: str, force: bool) -> None:
@@ -179,9 +210,10 @@ def run(repo: gcs.Repo, conf: Config, uri: str, stdin: TextIO, stdout: TextIO) -
             case "list":
                 reply(stdout, [*list_cmd(repo), ""])
             case "fetch":
+                bundles = gcs.list_all_bundles(repo)  # one listing per fetch batch, never per-ref re-lists
                 for fetch_line in read_batch(line, stdin):
                     _, sha, ref = (fetch_line.split() + ["", ""])[:3]
-                    fetch_ref(repo, ref, sha)
+                    fetch_ref(repo, ref, sha, bundles.get(ref, []), uri)
                 reply(stdout, [""])
             case "push":
                 refspecs = [push_line.split(" ", 1)[1] for push_line in read_batch(line, stdin)]
