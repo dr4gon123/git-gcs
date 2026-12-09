@@ -12,6 +12,7 @@ class ConfigLoadError(Exception):
 class Config:
     verbose: bool
     lock_ttl: int
+    max_chain: int = 20  # auto-compaction delta-count threshold; 0 disables auto (spec §8)
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -22,7 +23,16 @@ class Config:
             raise ConfigLoadError(f"GIT_REMOTE_GCS_LOCK_TTL must be an integer, got '{raw_ttl}'") from ex
         if lock_ttl <= 0:
             raise ConfigLoadError(f"GIT_REMOTE_GCS_LOCK_TTL must be positive, got {lock_ttl}")
-        return cls(verbose=os.getenv("GIT_REMOTE_GCS_VERBOSE", "0") == "1", lock_ttl=lock_ttl)
+        raw_chain = os.getenv("GIT_REMOTE_GCS_MAX_CHAIN", "20")
+        try:
+            max_chain = int(raw_chain)
+        except ValueError as ex:
+            raise ConfigLoadError(f"GIT_REMOTE_GCS_MAX_CHAIN must be an integer, got '{raw_chain}'") from ex
+        if max_chain < 0:
+            raise ConfigLoadError(f"GIT_REMOTE_GCS_MAX_CHAIN must be zero or positive, got {max_chain}")
+        return cls(
+            verbose=os.getenv("GIT_REMOTE_GCS_VERBOSE", "0") == "1", lock_ttl=lock_ttl, max_chain=max_chain
+        )
 
 
 def init_logging(verbose: bool) -> None:
