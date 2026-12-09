@@ -115,39 +115,65 @@ def fetch_ref(repo: gcs.Repo, ref: str, sha: str, bundles: list[gcs.Bundle], uri
             git("update-ref", "-d", scratch)  # no-op when the failure preceded the first link
 
 
-def check_push_allowed(repo: gcs.Repo, dst: str, sha: str, force: bool) -> None:
-    if force and gcs.is_protected(repo, dst):
-        raise PushRejectedError("branch is protected, force push not allowed")
-    remote_refs = gcs.list_refs(repo)
-    if conflict := next((r for r in remote_refs if gcs.is_nested(r, dst)), None):
-        raise PushRejectedError(f"conflicts with existing ref {conflict}")
-    if not force and dst in remote_refs and not is_ancestor(remote_refs[dst], sha):
-        raise PushRejectedError("non-fast-forward update, use --force to override")
+def _check_lock(repo: gcs.Repo, lock: gcs.Lock, ttl: int) -> None:
+    if not gcs.holds_lock(repo, lock):
+        raise gcs.RefLockError(f"lock expired during upload (ttl {ttl}s), keeping old bundles")
+
+
+def _bundle_full(tmpdir: Path, pin: str, sha: str) -> Path:
+    path = Path(tmpdir) / f"{sha}.bundle"
+    git("bundle", "create", str(path), pin)
+    return path
 
 
 def push_ref(repo: gcs.Repo, conf: Config, src: str, dst: str, force: bool) -> None:
     sha = git("rev-parse", "--verify", src)
     logger.debug("pushing %s -> %s (%s)", src, dst, sha)
-    with tempfile.TemporaryDirectory() as tmpdir:
-        # Bundle before locking: it does not depend on remote state and is the slow part for big repos.
-        # SUGGESTION: incremental bundles (with the remote sha as prerequisite) instead of full history
-        bundle_path = Path(tmpdir) / f"{sha}.bundle"
-        git("bundle", "create", str(bundle_path), src)
+    # Pin the tip before bundling: bundle create refuses bare-SHA positive ends, and the branch
+    # could move between rev-parse and bundling (the bundle must match the sha in its key).
+    pin = f"refs/gcs-temp/push-{uuid.uuid4().hex}"
+    git("update-ref", pin, sha)
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # Fulls are the slow part and do not depend on remote state: build one pre-lock when the
+            # push can already tell it will reset the chain (force or new branch). Deltas need the
+            # confirmed head and are tiny, so they are bundled under the lock. Reads need no lock.
+            pre_head = gcs.pick_head(gcs.list_ref_bundles(repo, dst))
+            full = _bundle_full(tmpdir, pin, sha) if force or pre_head is None else None
 
-        with gcs.ref_lock(repo, dst, conf.lock_ttl) as lock:
-            # Checked under the lock, otherwise two concurrent pushes both pass and the second one wins.
-            check_push_allowed(repo, dst, sha, force)
-            old_bundles = gcs.list_ref_bundles(repo, dst)
-            new_key = gcs.upload_bundle(repo, dst, sha, bundle_path)
-            if not gcs.holds_lock(repo, lock):
-                raise gcs.RefLockError(
-                    f"lock expired during upload (ttl {conf.lock_ttl}s), keeping old bundles"
-                )
-            for bundle in old_bundles:
-                if bundle.key != new_key:
-                    gcs.delete_blob(repo, bundle.key)
-            if gcs.get_head(repo) is None:
-                gcs.set_head(repo, dst)
+            with gcs.ref_lock(repo, dst, conf.lock_ttl) as lock:
+                # Classified under the lock, otherwise two concurrent pushes both pass and the second wins.
+                bundles = gcs.list_all_bundles(repo)  # one listing for the whole classification
+                refs = gcs.head_refs(bundles)
+                head = refs.get(dst)
+                if force and gcs.is_protected(repo, dst):
+                    raise PushRejectedError("branch is protected, force push not allowed")
+                if conflict := next((r for r in refs if gcs.is_nested(r, dst)), None):
+                    raise PushRejectedError(f"conflicts with existing ref {conflict}")
+                if head == sha:
+                    return  # no-op: upload nothing (a forced no-op can't bundle either, empty range)
+                if head and not force and not is_ancestor(head, sha):
+                    raise PushRejectedError("non-fast-forward update, use --force to override")
+                dst_bundles = bundles.get(dst, [])
+                if head is None or force or gcs.chain_gaps(dst_bundles):
+                    # full reset: upload a fresh full, then wipe the rest of the old chain. The pre-lock
+                    # read cannot always predict a reset (self-heal, state changed under us) — rebuild.
+                    if full is None:
+                        full = _bundle_full(tmpdir, pin, sha)
+                    new_key = gcs.upload_bundle(repo, dst, sha, full)
+                    _check_lock(repo, lock, conf.lock_ttl)
+                    for bundle in dst_bundles:  # upload-then-delete: a crash leaves a fork, never a gap
+                        if bundle.key != new_key:
+                            gcs.delete_blob(repo, bundle.key)
+                else:  # fast-forward: append one delta link, delete nothing
+                    delta = Path(tmpdir) / f"{head}-{sha}.bundle"
+                    git("bundle", "create", str(delta), f"{head}..{pin}")
+                    gcs.upload_bundle(repo, dst, sha, delta, base=head)
+                    _check_lock(repo, lock, conf.lock_ttl)
+                if gcs.get_head(repo) is None:
+                    gcs.set_head(repo, dst)
+    finally:
+        git("update-ref", "-d", pin)  # no-op if the pin was never created
 
 
 def delete_remote_ref(repo: gcs.Repo, conf: Config, dst: str) -> None:
