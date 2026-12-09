@@ -15,6 +15,47 @@ def _push(repo, conf, refspec):
     return remote.push_refspec(repo, conf, URI, refspec)
 
 
+def _ref_bundles(repo, ref):
+    return gcs.list_all_bundles(repo).get(ref, [])
+
+
+def _record_downloads(monkeypatch):
+    real = gcs.download_blob
+    keys: list[str] = []
+
+    def spy(repo, key, path):
+        keys.append(key)
+        real(repo, key, path)
+
+    monkeypatch.setattr(gcs, "download_blob", spy)
+    return keys
+
+
+def _bundle(work_dir, name, *revs):
+    path = work_dir / name
+    run_git(work_dir, "bundle", "create", str(path), *revs)
+    return path
+
+
+def _upload(repo, ref, filename, path):
+    repo.bucket.blob(repo.key(ref, filename)).upload_from_filename(str(path))
+
+
+def _make_chain(work_dir, names):
+    """Commit the names in order, creating a full bundle of the first commit and a delta per step.
+
+    Returns (shas, {storage filename: local bundle path}) following the base-in-key convention.
+    """
+    shas, files = [], {}
+    for i, name in enumerate(names):
+        shas.append(commit(work_dir, name))
+        prefix = "" if i == 0 else f"{shas[i - 1]}-"
+        files[f"{prefix}{shas[-1]}.bundle"] = _bundle(
+            work_dir, f"chain-{i}.bundle", "main" if i == 0 else f"{shas[i - 1]}..main"
+        )
+    return shas, files
+
+
 def test_push_fetch_roundtrip(repo, conf, work_dir, clone_dir, monkeypatch):
     sha = commit(work_dir, "a")
 
@@ -23,8 +64,21 @@ def test_push_fetch_roundtrip(repo, conf, work_dir, clone_dir, monkeypatch):
     assert [k for k in repo.bucket.objects if k.endswith("LOCK.lock")] == []
 
     monkeypatch.chdir(clone_dir)
-    remote.fetch_ref(repo, "refs/heads/main", sha)
+    remote.fetch_ref(repo, "refs/heads/main", sha, _ref_bundles(repo, "refs/heads/main"), URI)
     assert run_git(clone_dir, "cat-file", "-t", sha) == "commit"
+
+
+def test_fetch_fast_path_skips_downloads(repo, conf, work_dir, clone_dir, monkeypatch):
+    sha = commit(work_dir, "a")
+    assert _push(repo, conf, "refs/heads/main:refs/heads/main") == "ok refs/heads/main"
+    monkeypatch.chdir(clone_dir)
+    remote.fetch_ref(repo, "refs/heads/main", sha, _ref_bundles(repo, "refs/heads/main"), URI)
+    assert run_git(clone_dir, "cat-file", "-t", sha) == "commit"
+
+    # the second fetch finds the head locally: zero downloads
+    keys = _record_downloads(monkeypatch)
+    remote.fetch_ref(repo, "refs/heads/main", sha, _ref_bundles(repo, "refs/heads/main"), URI)
+    assert keys == []
 
 
 def test_non_fast_forward_rejected(repo, conf, work_dir):
@@ -110,12 +164,13 @@ def test_invalid_refspec(repo, conf):
     assert _push(repo, conf, "refs/heads/main:refs/heads/../x") == "error refs/heads/../x invalid refspec"
 
 
-def test_fetch_fails_on_corrupt_bundle(repo, work_dir):
+def test_fetch_fails_on_corrupt_bundle(repo, work_dir, clone_dir, monkeypatch):
     sha = "a" * 40
     repo.bucket.blob(f"my-repo/refs/heads/main/{sha}.bundle").upload_from_string("garbage")
+    monkeypatch.chdir(clone_dir)
 
     with pytest.raises(remote.FetchError):
-        remote.fetch_ref(repo, "refs/heads/main", sha)
+        remote.fetch_ref(repo, "refs/heads/main", sha, _ref_bundles(repo, "refs/heads/main"), URI)
 
 
 def test_option_cmd():

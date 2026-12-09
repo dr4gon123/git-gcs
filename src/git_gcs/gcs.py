@@ -221,6 +221,12 @@ def download_bundle(repo: Repo, ref: str, sha: str, local_path: Path) -> None:
     logger.debug("downloaded bundle %s", key)
 
 
+def download_blob(repo: Repo, key: str, local_path: Path) -> None:
+    """Download by exact key — delta links carry their base in the key (<base>-<tip>.bundle)."""
+    repo.bucket.blob(key).download_to_filename(str(local_path))
+    logger.debug("downloaded %s", key)
+
+
 def delete_blob(repo: Repo, key: str) -> None:
     with suppress(gcs_exceptions.NotFound):
         repo.bucket.blob(key).delete()

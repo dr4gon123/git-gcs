@@ -45,6 +45,11 @@ def is_ancestor(ancestor: str, descendant: str) -> bool:
     return res.returncode == 0
 
 
+def has_object(sha: str) -> bool:
+    res = subprocess.run(["git", "cat-file", "-e", sha], capture_output=True, check=False)
+    return res.returncode == 0
+
+
 def to_one_line(ex: BaseException) -> str:
     # git reads one status line per ref; a multi-line message would break the protocol
     return " ".join(str(ex).split()) or type(ex).__name__
@@ -68,10 +73,13 @@ def list_cmd(repo: gcs.Repo) -> list[str]:
     return lines
 
 
-def fetch_ref(repo: gcs.Repo, ref: str, sha: str) -> None:
+def fetch_ref(repo: gcs.Repo, ref: str, sha: str, bundles: list[gcs.Bundle], uri: str) -> None:
+    """Make the objects for `sha` available locally; git updates the real refs after the batch."""
     if not gcs.is_valid_ref(ref) or not gcs.SHA_RE.fullmatch(sha):
         raise FetchError(f"refusing to fetch invalid ref '{ref}' ({sha})")
     logger.debug("fetching %s (%s)", ref, sha)
+    if has_object(sha):  # head present => the whole chain's history is present
+        return
     with tempfile.TemporaryDirectory() as tmpdir:
         bundle_path = Path(tmpdir) / f"{sha}.bundle"
         try:
