@@ -164,6 +164,87 @@ def test_invalid_refspec(repo, conf):
     assert _push(repo, conf, "refs/heads/main:refs/heads/../x") == "error refs/heads/../x invalid refspec"
 
 
+def test_fetch_prefers_full_of_head(repo, conf, work_dir, clone_dir, monkeypatch):
+    shas, files = _make_chain(work_dir, ["a", "b", "c"])
+    for filename, path in files.items():
+        _upload(repo, "refs/heads/main", filename, path)
+    full = _bundle(work_dir, "head.bundle", "main")  # e.g. a compaction leftover full of the head
+    _upload(repo, "refs/heads/main", f"{shas[-1]}.bundle", full)
+
+    monkeypatch.chdir(clone_dir)
+    keys = _record_downloads(monkeypatch)
+    remote.fetch_ref(repo, "refs/heads/main", shas[-1], _ref_bundles(repo, "refs/heads/main"), URI)
+
+    # one download replaces the whole chain walk
+    assert keys == [repo.key("refs/heads/main", f"{shas[-1]}.bundle")]
+    assert run_git(clone_dir, "cat-file", "-t", shas[-1]) == "commit"
+
+
+def test_fetch_skips_present_prefix(repo, conf, work_dir, clone_dir, monkeypatch):
+    shas, files = _make_chain(work_dir, ["a", "b", "c"])
+    _upload(repo, "refs/heads/main", f"{shas[0]}.bundle", files[f"{shas[0]}.bundle"])
+    _upload(repo, "refs/heads/main", f"{shas[0]}-{shas[1]}.bundle", files[f"{shas[0]}-{shas[1]}.bundle"])
+    monkeypatch.chdir(clone_dir)
+    remote.fetch_ref(repo, "refs/heads/main", shas[1], _ref_bundles(repo, "refs/heads/main"), URI)
+    assert run_git(clone_dir, "for-each-ref", "refs/gcs-temp") == ""  # scratch refs never leak
+
+    _upload(repo, "refs/heads/main", f"{shas[1]}-{shas[2]}.bundle", files[f"{shas[1]}-{shas[2]}.bundle"])
+    keys = _record_downloads(monkeypatch)
+    remote.fetch_ref(repo, "refs/heads/main", shas[2], _ref_bundles(repo, "refs/heads/main"), URI)
+
+    # only the link the client is missing is downloaded
+    assert keys == [repo.key("refs/heads/main", f"{shas[1]}-{shas[2]}.bundle")]
+    assert run_git(clone_dir, "cat-file", "-t", shas[2]) == "commit"
+
+
+def test_fetch_shares_history_across_refs(repo, conf, work_dir, clone_dir, monkeypatch):
+    shas, files = _make_chain(work_dir, ["a", "b", "c"])
+    for filename, path in files.items():
+        _upload(repo, "refs/heads/main", filename, path)
+    monkeypatch.chdir(clone_dir)
+    remote.fetch_ref(repo, "refs/heads/main", shas[-1], _ref_bundles(repo, "refs/heads/main"), URI)
+
+    tip = commit(work_dir, "d")
+    link = _bundle(work_dir, "d.bundle", f"{shas[-1]}..main")
+    for filename, path in files.items():
+        _upload(repo, "refs/heads/other", filename, path)
+    _upload(repo, "refs/heads/other", f"{shas[-1]}-{tip}.bundle", link)
+
+    keys = _record_downloads(monkeypatch)
+    remote.fetch_ref(repo, "refs/heads/other", tip, _ref_bundles(repo, "refs/heads/other"), URI)
+
+    # main's objects complete other's chain prefix: only its last link is downloaded
+    assert keys == [repo.key("refs/heads/other", f"{shas[-1]}-{tip}.bundle")]
+    assert run_git(clone_dir, "cat-file", "-t", tip) == "commit"
+
+
+def test_fetch_reports_gap(repo, conf, work_dir, clone_dir, monkeypatch):
+    shas, files = _make_chain(work_dir, ["a", "b", "c"])
+    _upload(repo, "refs/heads/main", f"{shas[0]}.bundle", files[f"{shas[0]}.bundle"])
+    # the middle link is missing: nothing provides shas[1], so the chain cannot be applied
+    _upload(repo, "refs/heads/main", f"{shas[1]}-{shas[2]}.bundle", files[f"{shas[1]}-{shas[2]}.bundle"])
+    monkeypatch.chdir(clone_dir)
+
+    with pytest.raises(remote.FetchError) as ex:
+        remote.fetch_ref(repo, "refs/heads/main", shas[-1], _ref_bundles(repo, "refs/heads/main"), URI)
+    assert str(ex.value) == f"chain for refs/heads/main is broken at {shas[-1]}; run git-gcs doctor {URI}"
+
+
+def test_fetch_cleans_up_temp_refs_after_failure(repo, conf, work_dir, tmp_path, monkeypatch):
+    shas, files = _make_chain(work_dir, ["a", "b", "c", "d"])
+    for filename, path in files.items():
+        _upload(repo, "refs/heads/main", filename, path)
+    repo.bucket.blob(repo.key("refs/heads/main", f"{shas[1]}-{shas[2]}.bundle")).upload_from_string("garbage")
+
+    broken = tmp_path / "broken-clone"
+    run_git(tmp_path, "init", "-q", "-b", "main", broken.name)
+    monkeypatch.chdir(broken)
+    with pytest.raises(remote.FetchError):
+        remote.fetch_ref(repo, "refs/heads/main", shas[-1], _ref_bundles(repo, "refs/heads/main"), URI)
+    # the first two links were applied and left scratch refs; the failure still cleans them up
+    assert run_git(broken, "for-each-ref", "refs/gcs-temp") == ""
+
+
 def test_fetch_fails_on_corrupt_bundle(repo, work_dir, clone_dir, monkeypatch):
     sha = "a" * 40
     repo.bucket.blob(f"my-repo/refs/heads/main/{sha}.bundle").upload_from_string("garbage")
