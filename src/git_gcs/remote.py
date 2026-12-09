@@ -154,16 +154,15 @@ def push_ref(repo: gcs.Repo, conf: Config, src: str, dst: str, force: bool) -> N
                     return  # no-op: upload nothing (a forced no-op can't bundle either, empty range)
                 if head and not force and not is_ancestor(head, sha):
                     raise PushRejectedError("non-fast-forward update, use --force to override")
-                if head is None or force or gcs.chain_gaps(bundles.get(dst, [])):
+                dst_bundles = bundles.get(dst, [])
+                if head is None or force or gcs.chain_gaps(dst_bundles):
                     # full reset: upload a fresh full, then wipe the rest of the old chain. The pre-lock
                     # read cannot always predict a reset (self-heal, state changed under us) — rebuild.
                     if full is None:
                         full = _bundle_full(tmpdir, pin, sha)
                     new_key = gcs.upload_bundle(repo, dst, sha, full)
                     _check_lock(repo, lock, conf.lock_ttl)
-                    for bundle in bundles.get(
-                        dst, []
-                    ):  # upload-then-delete: a crash leaves a fork, never a gap
+                    for bundle in dst_bundles:  # upload-then-delete: a crash leaves a fork, never a gap
                         if bundle.key != new_key:
                             gcs.delete_blob(repo, bundle.key)
                 else:  # fast-forward: append one delta link, delete nothing

@@ -15,10 +15,16 @@ pytestmark = pytest.mark.integration
 
 
 @pytest.fixture
-def uri(bucket, run_prefix, git_env, monkeypatch) -> str:
+def repo(bucket, run_prefix) -> gcs.Repo:
+    # the per-run repo this suite pushes to; tests may inspect its chain directly
+    return gcs.Repo(bucket=bucket, prefix=f"{run_prefix}/{uuid.uuid4().hex}")
+
+
+@pytest.fixture
+def uri(repo, bucket, git_env, monkeypatch) -> str:
     # git looks up git-remote-gcs on PATH, use the one installed in this venv
     monkeypatch.setenv("PATH", f"{os.path.dirname(sys.executable)}{os.pathsep}{os.environ['PATH']}")
-    return f"gcs://{bucket.name}/{run_prefix}/{uuid.uuid4().hex}"
+    return f"gcs://{bucket.name}/{repo.prefix}"
 
 
 @pytest.fixture
@@ -50,6 +56,45 @@ def test_push_and_clone(work_dir, uri, tmp_path):
     assert run_git(clone, "rev-parse", "HEAD") == sha
     assert (clone / "a").read_text() == "a"
     assert run_git(clone, "rev-parse", "v1") == sha
+
+
+def test_incremental_push_then_clone(work_dir, uri, repo, tmp_path):
+    first = commit(work_dir, "a")
+    run_git(work_dir, "push", "-q", "origin", "main")
+    second = commit(work_dir, "b")
+    run_git(work_dir, "push", "-q", "origin", "main")
+
+    # the second push appended a delta link instead of re-uploading the full history
+    bundles = {b.sha: b for b in gcs.list_ref_bundles(repo, "refs/heads/main")}
+    assert (bundles[first].kind, bundles[second].kind) == ("full", "delta")
+    assert bundles[second].base == first
+
+    run_git(tmp_path, "clone", "-q", uri, "clone")  # fresh clone reconstructs the chain
+    clone = tmp_path / "clone"
+    assert run_git(clone, "rev-parse", "HEAD") == second
+    assert (clone / "b").read_text() == "b"
+
+
+def test_second_client_fetches_incrementally(work_dir, uri, tmp_path):
+    commit(work_dir, "a")
+    run_git(work_dir, "push", "-q", "origin", "main")
+    run_git(tmp_path, "clone", "-q", uri, "client")
+    client = tmp_path / "client"
+
+    pushed = commit(work_dir, "b")  # pushed by another client while `client` stays behind
+    run_git(work_dir, "push", "-q", "origin", "main")
+
+    run_git(client, "fetch", "-q", "origin")
+    assert run_git(client, "rev-parse", "origin/main") == pushed
+    assert run_git(client, "cat-file", "-t", pushed) == "commit"
+
+
+def test_push_bare_sha(work_dir):
+    sha = commit(work_dir, "a")
+
+    run_git(work_dir, "push", "-q", "origin", f"{sha}:refs/heads/from-sha")
+
+    assert _remote_refs(work_dir) == {"refs/heads/from-sha": sha}
 
 
 def test_non_fast_forward_needs_force(work_dir, uri, tmp_path):
