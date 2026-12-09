@@ -1,7 +1,8 @@
 """
 Storage layout in GCS:
     <prefix>/HEAD                              - contains the default branch ref
-    <prefix>/<ref>/<sha>.bundle                - git bundle for a ref, e.g. refs/heads/main
+    <prefix>/<ref>/<sha>.bundle                - full bundle (chain root) for a ref, e.g. refs/heads/main
+    <prefix>/<ref>/<base>-<sha>.bundle         - delta bundle (chain link), base is its prerequisite
     <prefix>/<ref>/LOCK.lock                   - lock for concurrent push protection
     <prefix>/<ref>/PROTECTED                   - marker for protected branches
 """
@@ -15,6 +16,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 
 from google.api_core import exceptions as gcs_exceptions
 from google.cloud import storage
@@ -22,6 +24,7 @@ from google.cloud import storage
 logger = logging.getLogger(__name__)
 
 SHA_RE = re.compile(r"[0-9a-f]{40}")
+BUNDLE_KEY_RE = re.compile(r"^([0-9a-f]{40})(?:-([0-9a-f]{40}))?\.bundle$")
 LOCK_NAME = "LOCK.lock"
 PROTECTED_NAME = "PROTECTED"
 
@@ -47,7 +50,9 @@ class Repo:
 @dataclass(frozen=True)
 class Bundle:
     ref: str
-    sha: str
+    sha: str  # the tip
+    kind: Literal["full", "delta"]
+    base: str | None  # fulls are chain roots (base=None), deltas extend their base
     key: str
     updated: datetime
 
@@ -92,10 +97,19 @@ def _rel(repo: Repo, key: str) -> str:
 
 def _parse_bundle(repo: Repo, blob: storage.Blob) -> Bundle | None:
     ref, _, filename = _rel(repo, blob.name).rpartition("/")
-    sha = filename.removesuffix(".bundle")
-    if not filename.endswith(".bundle") or not SHA_RE.fullmatch(sha) or not is_valid_ref(ref):
+    match = BUNDLE_KEY_RE.fullmatch(filename) if is_valid_ref(ref) else None
+    if not match:
         return None
-    return Bundle(ref=ref, sha=sha, key=blob.name, updated=blob.updated)
+    # <base>-<tip>.bundle: the delta's sha is its tip; a full key has no base group
+    base = match.group(1) if match.group(2) else None
+    return Bundle(
+        ref=ref,
+        sha=match.group(2) or match.group(1),
+        kind="delta" if base else "full",
+        base=base,
+        key=blob.name,
+        updated=blob.updated,
+    )
 
 
 def list_all_bundles(repo: Repo) -> dict[str, list[Bundle]]:
