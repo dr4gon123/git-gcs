@@ -32,6 +32,18 @@ def _record_downloads(monkeypatch):
     return keys
 
 
+def _record_uploads(monkeypatch):
+    real = gcs.upload_bundle
+    calls: list[tuple[str, str, str | None]] = []
+
+    def spy(repo, ref, sha, path, base=None):
+        calls.append((ref, sha, base))
+        return real(repo, ref, sha, path, base)
+
+    monkeypatch.setattr(gcs, "upload_bundle", spy)
+    return calls
+
+
 def _bundle(work_dir, name, *revs):
     path = work_dir / name
     run_git(work_dir, "bundle", "create", str(path), *revs)
@@ -195,9 +207,98 @@ def test_push_fails_if_lock_lost_during_upload(repo, conf, work_dir, monkeypatch
     assert gcs.acquire_lock(repo, "refs/heads/main", ttl=60) is None
 
 
+def test_push_lock_lost_during_delta_upload_leaves_fork(repo, conf, work_dir, monkeypatch):
+    commit(work_dir, "a")
+    _push(repo, conf, "refs/heads/main:refs/heads/main")
+    base = commit(work_dir, "b")
+    _push(repo, conf, "refs/heads/main:refs/heads/main")  # chain: full(a) + delta(a-b)
+    commit(work_dir, "c")
+    fake = "e" * 40  # where the client that took over the lock pushed from the same base
+
+    upload = gcs.upload_bundle
+
+    def _upload_and_lose_lock(repo, ref, sha, path, base=None):
+        repo.bucket.blob(repo.key(ref, f"{base}-{fake}.bundle")).upload_from_string("x")
+        key = upload(repo, ref, sha, path, base)
+        del repo.bucket.objects[repo.key(ref, gcs.LOCK_NAME)]
+        gcs.acquire_lock(repo, ref, ttl=60)
+        return key
+
+    monkeypatch.setattr(gcs, "upload_bundle", _upload_and_lose_lock)
+
+    assert "lock expired during upload" in _push(repo, conf, "refs/heads/main:refs/heads/main")
+    # the disowned delta stays (kept bundles): it forked the chain; doctor resolves it later
+    bundles = _ref_bundles(repo, "refs/heads/main")
+    assert f"{base}-{fake}.bundle" in {b.key.rpartition("/")[2] for b in bundles}
+    assert len(gcs.head_bundles(bundles)) == 2
+    assert gcs.chain_gaps(bundles) == []
+
+
 def test_invalid_refspec(repo, conf):
     assert _push(repo, conf, "refs/heads/main") == "error refs/heads/main invalid refspec"
     assert _push(repo, conf, "refs/heads/main:refs/heads/../x") == "error refs/heads/../x invalid refspec"
+
+
+def test_push_no_op_at_head(repo, conf, work_dir, monkeypatch):
+    commit(work_dir, "a")
+    _push(repo, conf, "refs/heads/main:refs/heads/main")
+    before = set(repo.bucket.objects)
+    uploads = _record_uploads(monkeypatch)
+
+    assert _push(repo, conf, "refs/heads/main:refs/heads/main") == "ok refs/heads/main"
+    assert _push(repo, conf, "+refs/heads/main:refs/heads/main") == "ok refs/heads/main"
+    # nothing uploaded for a head-equal push, forced or not (git bundle create refuses empty
+    # ranges); the lock is taken and released, leaving the stored bundles untouched
+    assert uploads == []
+    assert set(repo.bucket.objects) == before
+
+
+def test_push_fast_forward_appends_delta(repo, conf, work_dir):
+    first = commit(work_dir, "a")
+    _push(repo, conf, "refs/heads/main:refs/heads/main")
+    second = commit(work_dir, "b")
+    before = set(repo.bucket.objects)
+
+    assert _push(repo, conf, "refs/heads/main:refs/heads/main") == "ok refs/heads/main"
+
+    bundles = {b.sha: b for b in _ref_bundles(repo, "refs/heads/main")}
+    assert set(bundles) == {first, second}
+    assert (bundles[first].kind, bundles[first].base) == ("full", None)
+    assert (bundles[second].kind, bundles[second].base) == ("delta", first)
+    # append-only: exactly the delta link was added, nothing deleted
+    assert set(repo.bucket.objects) == before | {repo.key("refs/heads/main", f"{first}-{second}.bundle")}
+
+
+def test_push_force_resets_chain(repo, conf, work_dir):
+    commit(work_dir, "a")
+    _push(repo, conf, "refs/heads/main:refs/heads/main")
+    commit(work_dir, "b")
+    _push(repo, conf, "refs/heads/main:refs/heads/main")  # chain: full(a) + delta(a-b)
+    run_git(work_dir, "checkout", "-q", "--orphan", "other")
+    diverged = commit(work_dir, "c")
+
+    assert _push(repo, conf, "+refs/heads/other:refs/heads/main") == "ok refs/heads/main"
+    assert gcs.list_refs(repo) == {"refs/heads/main": diverged}
+    # upload-then-delete: the old chain's fulls and deltas are wiped, one fresh full remains
+    assert [b.key for b in _ref_bundles(repo, "refs/heads/main")] == [
+        repo.key("refs/heads/main", f"{diverged}.bundle")
+    ]
+
+
+def test_push_self_heals_broken_chain(repo, conf, work_dir):
+    first = commit(work_dir, "a")
+    _push(repo, conf, "refs/heads/main:refs/heads/main")
+    # a delta whose base nothing provides, e.g. from a crash mid-delete on a force reset
+    orphan = "f" * 40
+    repo.bucket.blob(repo.key("refs/heads/main", f"{orphan}-{first}.bundle")).upload_from_string("x")
+    second = commit(work_dir, "b")
+
+    assert _push(repo, conf, "refs/heads/main:refs/heads/main") == "ok refs/heads/main"
+    # the gapped chain is never extended by a delta: the push resets it to one fresh full
+    assert [b.key for b in _ref_bundles(repo, "refs/heads/main")] == [
+        repo.key("refs/heads/main", f"{second}.bundle")
+    ]
+    assert gcs.list_refs(repo) == {"refs/heads/main": second}
 
 
 def test_fetch_prefers_full_of_head(repo, conf, work_dir, clone_dir, monkeypatch):

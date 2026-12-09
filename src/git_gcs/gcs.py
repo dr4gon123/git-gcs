@@ -188,12 +188,13 @@ def chain_garbage(bundles: list[Bundle]) -> list[Bundle]:
     return [b for b in bundles if b.key not in reachable]
 
 
+def head_refs(listing: dict[str, list[Bundle]]) -> dict[str, str]:
+    """ref -> head sha for a listing taken with list_all_bundles; the refs a client sees."""
+    return {ref: head.sha for ref, bundles in sorted(listing.items()) if (head := pick_head(bundles))}
+
+
 def list_refs(repo: Repo) -> dict[str, str]:
-    refs = {}
-    for ref, bundles in sorted(list_all_bundles(repo).items()):
-        if head := pick_head(bundles):
-            refs[ref] = head.sha
-    return refs
+    return head_refs(list_all_bundles(repo))
 
 
 def get_head(repo: Repo) -> str | None:
@@ -208,8 +209,8 @@ def set_head(repo: Repo, ref: str) -> None:
     logger.debug("set HEAD -> %s", ref)
 
 
-def upload_bundle(repo: Repo, ref: str, sha: str, local_path: Path) -> str:
-    key = repo.key(ref, f"{sha}.bundle")
+def upload_bundle(repo: Repo, ref: str, sha: str, local_path: Path, base: str | None = None) -> str:
+    key = repo.key(ref, f"{base}-{sha}.bundle" if base else f"{sha}.bundle")
     repo.bucket.blob(key).upload_from_filename(str(local_path))
     logger.debug("uploaded bundle %s", key)
     return key
