@@ -148,6 +148,46 @@ def pick_head(bundles: list[Bundle]) -> Bundle | None:
     return None  # unreachable for real data: a base/tip cycle would be needed to hide every head
 
 
+def bundle_chain(bundles: list[Bundle], tip: str) -> list[Bundle]:
+    """The chain ending at tip, walked back to its root full and returned oldest bundle first.
+
+    Each step prefers a full of the tip, then a delta whose base the ref provides; a gap ends the
+    walk with the delta whose base is missing included. A tip no bundle provides yields [].
+    """
+    by_tip: dict[str, list[Bundle]] = {}
+    for bundle in bundles:
+        by_tip.setdefault(bundle.sha, []).append(bundle)
+    chain: list[Bundle] = []
+    seen: set[str] = set()
+    while tip not in seen and tip in by_tip:
+        seen.add(tip)
+        candidates = by_tip[tip]
+        link = (
+            next((b for b in candidates if b.kind == "full"), None)  # a chain root ends the walk
+            or next((b for b in candidates if b.kind == "delta" and b.base in by_tip), None)  # provided link
+            or next((b for b in candidates if b.kind == "delta"), None)  # else the gap itself, walk ends
+        )
+        if link is None:
+            break
+        chain.append(link)
+        if link.kind == "delta":
+            tip = link.base
+    chain.reverse()
+    return chain
+
+
+def chain_gaps(bundles: list[Bundle]) -> list[Bundle]:
+    """Deltas whose base no bundle on the ref provides — a broken chain (glossary: gap)."""
+    tips = {b.sha for b in bundles}
+    return [b for b in bundles if b.kind == "delta" and b.base not in tips]
+
+
+def chain_garbage(bundles: list[Bundle]) -> list[Bundle]:
+    """Bundles on no head's chain (glossary: garbage) — invisible to clients, safe to delete."""
+    reachable = {b.key for head in head_bundles(bundles) for b in bundle_chain(bundles, head.sha)}
+    return [b for b in bundles if b.key not in reachable]
+
+
 def list_refs(repo: Repo) -> dict[str, str]:
     refs = {}
     for ref, bundles in sorted(list_all_bundles(repo).items()):

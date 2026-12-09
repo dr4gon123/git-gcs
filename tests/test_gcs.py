@@ -126,6 +126,111 @@ def test_list_refs_full_of_head_is_not_a_fork(repo):
     assert gcs.list_refs(repo) == {ref: SHA_B}
 
 
+def test_bundle_chain_walks_from_root_full_to_tip(repo):
+    ref = "refs/heads/main"
+    _plant(repo, ref, SHA_C, base=SHA_B)
+    _plant(repo, ref, SHA_A)
+    _plant(repo, ref, SHA_B, base=SHA_A)
+    bundles = gcs.list_ref_bundles(repo, ref)
+
+    chain = gcs.bundle_chain(bundles, SHA_C)
+
+    assert [(b.kind, b.sha) for b in chain] == [("full", SHA_A), ("delta", SHA_B), ("delta", SHA_C)]
+
+
+def test_bundle_chain_prefers_full_of_tip(repo):
+    ref = "refs/heads/main"
+    _plant(repo, ref, SHA_A)
+    _plant(repo, ref, SHA_B, base=SHA_A)
+    _plant(repo, ref, SHA_B)
+    bundles = gcs.list_ref_bundles(repo, ref)
+
+    chain = gcs.bundle_chain(bundles, SHA_B)
+
+    assert [(b.kind, b.sha) for b in chain] == [("full", SHA_B)]
+
+
+def test_bundle_chain_stops_at_gap(repo):
+    ref = "refs/heads/main"
+    _plant(repo, ref, SHA_C, base=SHA_ORPHAN)  # base nothing provides
+    _plant(repo, ref, SHA_D, base=SHA_C)
+    bundles = gcs.list_ref_bundles(repo, ref)
+
+    chain = gcs.bundle_chain(bundles, SHA_D)
+
+    assert [(b.kind, b.sha) for b in chain] == [("delta", SHA_C), ("delta", SHA_D)]
+
+
+def test_bundle_chain_of_missing_tip_is_empty(repo):
+    assert gcs.bundle_chain(gcs.list_ref_bundles(repo, "refs/heads/main"), SHA_A) == []
+
+
+def test_chain_gaps_empty_for_healthy_chain(repo):
+    ref = "refs/heads/main"
+    _plant(repo, ref, SHA_A)
+    _plant(repo, ref, SHA_B, base=SHA_A)
+    bundles = gcs.list_ref_bundles(repo, ref)
+
+    assert gcs.chain_gaps(bundles) == []
+
+
+def test_chain_gaps_flags_deltas_with_unprovided_base(repo):
+    ref = "refs/heads/main"
+    _plant(repo, ref, SHA_C, base=SHA_ORPHAN)
+    _plant(repo, ref, SHA_D, base=SHA_C)
+    bundles = gcs.list_ref_bundles(repo, ref)
+
+    gaps = gcs.chain_gaps(bundles)
+
+    assert [(b.base, b.sha) for b in gaps] == [(SHA_ORPHAN, SHA_C)]
+
+
+def test_chain_garbage_empty_for_healthy_chain(repo):
+    ref = "refs/heads/main"
+    _plant(repo, ref, SHA_A)
+    _plant(repo, ref, SHA_B, base=SHA_A)
+    _plant(repo, ref, SHA_C, base=SHA_B)
+    bundles = gcs.list_ref_bundles(repo, ref)
+
+    assert gcs.chain_garbage(bundles) == []
+
+
+def test_chain_garbage_flags_links_superseded_by_full_of_head(repo):
+    ref = "refs/heads/main"
+    _plant(repo, ref, SHA_A)
+    _plant(repo, ref, SHA_B, base=SHA_A)
+    _plant(repo, ref, SHA_B)
+    bundles = gcs.list_ref_bundles(repo, ref)
+
+    garbage = {b.key for b in gcs.chain_garbage(bundles)}
+
+    assert garbage == {repo.key(ref, f"{SHA_A}.bundle"), repo.key(ref, f"{SHA_A}-{SHA_B}.bundle")}
+
+
+def test_chain_garbage_flags_delta_on_no_heads_chain(repo):
+    # two deltas end at the same tip; the one whose base nothing provides reconstructs no head
+    ref = "refs/heads/main"
+    _plant(repo, ref, SHA_A)
+    _plant(repo, ref, SHA_B, base=SHA_A)
+    _plant(repo, ref, SHA_B, base=SHA_ORPHAN)
+    bundles = gcs.list_ref_bundles(repo, ref)
+
+    garbage = gcs.chain_garbage(bundles)
+
+    assert [b.key for b in garbage] == [repo.key(ref, f"{SHA_ORPHAN}-{SHA_B}.bundle")]
+
+
+def test_chain_garbage_keeps_fork_loser_chains(repo):
+    # a loser chain lies on the loser head's chain: garbage is on NO head's chain, forks are separate
+    ref = "refs/heads/main"
+    _plant(repo, ref, SHA_A)
+    _plant(repo, ref, SHA_B, base=SHA_A)
+    _plant(repo, ref, SHA_D)
+    bundles = gcs.list_ref_bundles(repo, ref)
+
+    assert gcs.chain_garbage(bundles) == []
+
+
 def test_list_ref_bundles_ignores_nested_ref(repo):
     repo.bucket.blob(f"my-repo/refs/heads/foo/{SHA_A}.bundle").upload_from_string("")
     repo.bucket.blob(f"my-repo/refs/heads/foo/bar/{SHA_B}.bundle").upload_from_string("")
