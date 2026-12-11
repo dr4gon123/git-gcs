@@ -247,10 +247,10 @@ def doctor_cmd(args: argparse.Namespace) -> None:
     print(f"Analyzing repository at {args.uri}\n")
     doctor(
         repo,
-        repair=args.delete_bundle,  # transitional until the --repair flag lands
+        repair=args.repair,
         lock_ttl=args.lock_ttl,
         clear_locks=args.clear_locks,
-        deep=False,
+        deep=args.deep,
     )
 
 
@@ -264,17 +264,19 @@ def unprotect_cmd(args: argparse.Namespace) -> None:
     print(f"Unprotected branch: {args.branch}")
 
 
-def delete_branch_cmd(args: argparse.Namespace) -> None:
-    repo = gcs.Repo.from_uri(args.uri)
-    ref = f"refs/heads/{args.branch}"
-
-    with gcs.ref_lock(repo, ref, args.lock_ttl):
+def delete_branch(repo: gcs.Repo, ref: str, lock_ttl: int) -> None:
+    """Delete a remote branch: the ref's whole bundle chain, under the ref lock."""
+    with gcs.ref_lock(repo, ref, lock_ttl):
         if gcs.is_protected(repo, ref):
-            sys.exit(f"Error: branch '{args.branch}' is protected. Unprotect it first.")
+            sys.exit(f"Error: branch '{ref.removeprefix('refs/heads/')}' is protected. Unprotect it first.")
         if not gcs.list_ref_bundles(repo, ref):
-            sys.exit(f"Branch '{args.branch}' not found on remote.")
+            sys.exit(f"Branch '{ref.removeprefix('refs/heads/')}' not found on remote.")
         gcs.delete_ref(repo, ref)
-    print(f"Deleted branch: {args.branch}")
+    print(f"Deleted branch: {ref.removeprefix('refs/heads/')}")
+
+
+def delete_branch_cmd(args: argparse.Namespace) -> None:
+    delete_branch(gcs.Repo.from_uri(args.uri), f"refs/heads/{args.branch}", args.lock_ttl)
 
 
 def _covered_shas(bundles: list[gcs.Bundle], head_sha: str) -> set[str]:
@@ -395,7 +397,14 @@ def create_parser() -> argparse.ArgumentParser:
     doctor_parser = subparsers.add_parser("doctor", help="Diagnose and fix repository issues")
     doctor_parser.add_argument("uri", help="GCS URI (gcs://bucket/prefix)")
     doctor_parser.add_argument(
-        "--delete-bundle", action="store_true", help="Keep only the newest bundle per ref"
+        "--repair",
+        action="store_true",
+        help="Repair each ref to one healthy minimal chain (fork winner kept, garbage and broken sub-chains deleted)",
+    )
+    doctor_parser.add_argument(
+        "--deep",
+        action="store_true",
+        help="Also cross-check each bundle's header against its key (one download per object)",
     )
     doctor_parser.add_argument("--clear-locks", action="store_true", help="Remove locks older than --lock-ttl")
     doctor_parser.add_argument(

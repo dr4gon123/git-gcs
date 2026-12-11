@@ -2,6 +2,7 @@
 
 from datetime import timedelta
 
+import pytest
 from conftest import commit, run_git
 
 from git_gcs import cli, gcs
@@ -415,3 +416,34 @@ def test_deep_never_compares_the_ref_name(repo, work_dir, capsys):
     cli.check_chains(repo, gcs.list_all_bundles(repo), repair=False, lock_ttl=60, deep=True)
 
     assert "All chains healthy." in capsys.readouterr().out
+
+
+def test_doctor_flags_are_repair_and_deep(repo):
+    args = cli.create_parser().parse_args(["doctor", "gcs://b/p", "--repair", "--deep", "--clear-locks"])
+    assert args.repair and args.deep and args.clear_locks
+    with pytest.raises(SystemExit):  # --delete-bundle is gone: clean break (spec §11)
+        cli.create_parser().parse_args(["doctor", "gcs://b/p", "--delete-bundle"])
+
+
+def test_delete_branch_removes_whole_chain(repo):
+    ref = "refs/heads/x"
+    _plant(repo, ref, "a" * 40)
+    _plant(repo, ref, "b" * 40, base="a" * 40)
+    _plant(repo, ref, "c" * 40, base="b" * 40)
+    gcs.set_head(repo, ref)
+
+    cli.delete_branch(repo, ref, lock_ttl=60)
+
+    assert gcs.list_all_bundles(repo) == {}
+    assert gcs.get_head(repo) is None  # deleting the ref HEAD points at also clears HEAD
+
+
+def test_delete_branch_refuses_protected(repo):
+    ref = "refs/heads/main"
+    key = _plant(repo, ref, "a" * 40)
+    gcs.protect_ref(repo, ref)
+
+    with pytest.raises(SystemExit):
+        cli.delete_branch(repo, ref, lock_ttl=60)
+
+    assert key in [b.key for b in gcs.list_ref_bundles(repo, ref)]  # nothing deleted
