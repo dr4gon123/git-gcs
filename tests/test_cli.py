@@ -360,3 +360,58 @@ def test_repair_healthy_ref_is_untouched(repo, capsys):
     assert sorted(b.key for b in gcs.list_ref_bundles(repo, ref)) == sorted(keys)
     assert repo.bucket.objects == before  # a healthy chain means zero object reads and writes
     assert "All chains healthy." in capsys.readouterr().out
+
+
+def test_deep_clean_real_bundles_pass(repo, work_dir, capsys):
+    ref = "refs/heads/main"
+    shas, _ = _upload_chain(repo, ref, work_dir, ["a", "b"])
+
+    cli.doctor(repo, repair=False, lock_ttl=60, clear_locks=False, deep=True)
+
+    out = capsys.readouterr().out
+    assert f"  refs/heads/main -> {shas[-1][:12]} [chain: 1 full + 1 delta]" in out
+    assert "All chains healthy." in out and "DEEP MISMATCH" not in out
+
+
+def test_deep_flags_delta_whose_header_base_differs_from_key(repo, work_dir, capsys):
+    ref = "refs/heads/main"
+    shas, _files = _upload_chain(repo, ref, work_dir, ["a", "b", "c"])
+    # a delta a..c (header prerequisite a, tip c) planted under b-c's key: listing looks healthy,
+    # only the header cross-check sees the lie
+    wrong = _bundle(work_dir, "wrong-base.bundle", f"{shas[0]}..main")
+    key = repo.key(ref, f"{shas[1]}-{shas[2]}.bundle")
+    repo.bucket.blob(key).upload_from_filename(str(wrong))
+
+    cli.check_chains(repo, gcs.list_all_bundles(repo), repair=True, lock_ttl=60, deep=True)
+
+    out = capsys.readouterr().out
+    assert f"DEEP MISMATCH: {key} (prerequisite(s) ['{shas[0]}'] != base {shas[1][:12]}" in out
+    remaining = sorted(b.key.rpartition("/")[2] for b in gcs.list_ref_bundles(repo, ref))
+    assert remaining == sorted([f"{shas[0]}.bundle", f"{shas[0]}-{shas[1]}.bundle"])  # live chain stays
+
+
+def test_deep_flags_full_whose_ref_sha_differs_from_key_tip(repo, work_dir, capsys):
+    ref = "refs/heads/main"
+    shas, _ = _upload_chain(repo, ref, work_dir, ["a"])
+    commit(work_dir, "other")  # main moves; its full names the new tip
+    other_full = _bundle(work_dir, "other.bundle", "main")  # header names the new tip, key says shas[0]
+    key = repo.key(ref, f"{shas[0]}.bundle")
+    repo.bucket.blob(key).upload_from_filename(str(other_full))
+
+    cli.check_chains(repo, gcs.list_all_bundles(repo), repair=True, lock_ttl=60, deep=True)
+
+    out = capsys.readouterr().out
+    assert f"DEEP MISMATCH: {key}" in out and f"don't name tip {shas[0][:12]}" in out
+    assert key not in [b.key for b in gcs.list_ref_bundles(repo, ref)]  # repair deleted it
+    assert "Deleted 1 garbage bundle(s); next push self-heals" in out  # nothing valid remains
+
+
+def test_deep_never_compares_the_ref_name(repo, work_dir, capsys):
+    _, files = _upload_chain(repo, "refs/heads/main", work_dir, ["a"])  # header says refs/heads/main
+    # the same bundle content under another ref: a cosmetic name difference must not be flagged
+    key = repo.key("refs/heads/feature", next(iter(files)))
+    repo.bucket.blob(key).upload_from_filename(str(next(iter(files.values()))))
+
+    cli.check_chains(repo, gcs.list_all_bundles(repo), repair=False, lock_ttl=60, deep=True)
+
+    assert "All chains healthy." in capsys.readouterr().out
