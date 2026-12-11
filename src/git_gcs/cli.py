@@ -398,7 +398,10 @@ def create_parser() -> argparse.ArgumentParser:
         "--dry-run", action="store_true", help="Report chains without uploading or deleting"
     )
     compact_parser.add_argument(
-        "--lock-ttl", type=int, default=None, help="Lock TTL in seconds (default: GIT_REMOTE_GCS_LOCK_TTL, or 60)"
+        "--lock-ttl",
+        type=int,
+        default=None,
+        help="Lock TTL in seconds (default: GIT_REMOTE_GCS_LOCK_TTL, or 60)",
     )
     compact_parser.set_defaults(func=compact_cmd)
 
