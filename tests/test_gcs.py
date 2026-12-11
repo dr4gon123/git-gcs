@@ -252,6 +252,31 @@ def test_delete_ref_removes_full_and_delta_bundles(repo):
     assert gcs.list_all_bundles(repo) == {}
 
 
+def test_read_bundle_header_parses_prereqs_and_refs(repo):
+    # header layout produced by `git bundle create`: "# v2 git bundle", then "-<sha> <comment>"
+    # prerequisite lines and "<sha> <refname>" ref lines, an empty line, then the binary PACK
+    key = repo.key("refs/heads/main", f"{SHA_A}-{SHA_B}.bundle")
+    header = f"# v2 git bundle\n-{SHA_A} some subject\n{SHA_B} refs/heads/other\n\nPACK...".encode()
+    repo.bucket.blob(key).upload_from_string(header)
+
+    prereqs, ref_shas = gcs.read_bundle_header(repo, key)
+
+    assert prereqs == [SHA_A]
+    assert ref_shas == [SHA_B]  # only the SHA; the ref *name* is never extracted
+
+
+def test_read_bundle_header_stops_at_blank_line(repo):
+    # whatever follows the empty line is the PACK: never read, even if it has no header left
+    key = repo.key("refs/heads/main", f"{SHA_A}.bundle")
+    body = f"{SHA_A} refs/heads/main\n\n{SHA_B} refs/heads/decoy\nPACK\x00\xffbinary".encode()
+    repo.bucket.blob(key).upload_from_string(body)
+
+    prereqs, ref_shas = gcs.read_bundle_header(repo, key)
+
+    assert prereqs == []
+    assert ref_shas == [SHA_A]
+
+
 def test_fresh_lock_blocks(repo):
     assert gcs.acquire_lock(repo, "refs/heads/main", ttl=60) is not None
     assert gcs.acquire_lock(repo, "refs/heads/main", ttl=60) is None
