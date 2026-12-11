@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import re
+import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
@@ -234,6 +235,26 @@ def delete_blob(repo: Repo, key: str) -> None:
     with suppress(gcs_exceptions.NotFound):
         repo.bucket.blob(key).delete()
     logger.debug("deleted %s", key)
+
+
+def read_bundle_header(repo: Repo, key: str) -> tuple[list[str], list[str]]:
+    """(prerequisite shas, ref shas) from the bundle at key's plain-text header: lines before the
+    blank line, `-<sha> <comment>` prerequisites and `<sha> <refname>` refs. The PACK after the
+    blank line is never read; the ref *name* is not returned (temp refs make it cosmetic)."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = Path(tmpdir) / "bundle"
+        download_blob(repo, key, path)
+        prereqs: list[str] = []
+        ref_shas: list[str] = []
+        for raw in path.read_bytes().split(b"\n"):
+            if not raw.strip() or raw.startswith(b"PACK"):
+                break  # the empty line ends the header
+            line = raw.decode("ascii", errors="ignore")
+            if line.startswith("-"):
+                prereqs.append(line[1:41])
+            elif SHA_RE.fullmatch(line[:40]):
+                ref_shas.append(line[:40])
+        return prereqs, ref_shas
 
 
 def delete_ref(repo: Repo, ref: str) -> None:
