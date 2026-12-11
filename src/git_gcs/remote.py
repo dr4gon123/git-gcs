@@ -134,6 +134,13 @@ def _reaches_chain_limit(bundles: list[gcs.Bundle], max_chain: int) -> bool:
     return max_chain > 0 and sum(1 for b in bundles if b.kind == "delta") + 1 >= max_chain
 
 
+def _ensure_head(repo: gcs.Repo, dst: str) -> None:
+    """HEAD bookkeeping (spec §3 step 8), under the lock: every successful push — no-op, delta
+    or full reset — leaves dst as HEAD when HEAD is unset."""
+    if gcs.get_head(repo) is None:
+        gcs.set_head(repo, dst)
+
+
 def push_ref(repo: gcs.Repo, conf: Config, src: str, dst: str, force: bool) -> None:
     sha = git("rev-parse", "--verify", src)
     logger.debug("pushing %s -> %s (%s)", src, dst, sha)
@@ -167,6 +174,7 @@ def push_ref(repo: gcs.Repo, conf: Config, src: str, dst: str, force: bool) -> N
                 if conflict := next((r for r in refs if gcs.is_nested(r, dst)), None):
                     raise PushRejectedError(f"conflicts with existing ref {conflict}")
                 if head == sha:
+                    _ensure_head(repo, dst)  # a successful push keeps HEAD bookkeeping exact
                     return  # no-op: upload nothing (a forced no-op can't bundle either, empty range)
                 if head and not force and not is_ancestor(head, sha):
                     raise PushRejectedError("non-fast-forward update, use --force to override")
@@ -196,8 +204,7 @@ def push_ref(repo: gcs.Repo, conf: Config, src: str, dst: str, force: bool) -> N
                     git("bundle", "create", str(delta), f"{head}..{pin}")
                     gcs.upload_bundle(repo, dst, sha, delta, base=head)
                     _check_lock(repo, lock, conf.lock_ttl)
-                if gcs.get_head(repo) is None:
-                    gcs.set_head(repo, dst)
+                _ensure_head(repo, dst)
     finally:
         git("update-ref", "-d", pin)  # no-op if the pin was never created
 

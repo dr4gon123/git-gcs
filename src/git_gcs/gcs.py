@@ -191,6 +191,47 @@ def chain_garbage(bundles: list[Bundle]) -> list[Bundle]:
     return [b for b in bundles if b.key not in reachable]
 
 
+def chain_off_winner(bundles: list[Bundle], winner_chain: list[Bundle]) -> list[Bundle]:
+    """Bundles not on the winner's chain: garbage, loser chains, broken sub-chains. Unlike
+    chain_garbage (which keeps anything ANY head's chain needs), this judges against one chain:
+    a fork loser lies on its own head's chain, so chain_garbage keeps it and this drops it."""
+    keep = {b.key for b in winner_chain}
+    return [b for b in bundles if b.key not in keep]
+
+
+def covered_shas(bundles: list[Bundle], head_sha: str) -> set[str]:
+    """SHAs a full of head_sha provides per the ref's own delta graph: the head tip plus,
+    transitively, the bases of deltas ending at covered tips."""
+    covered = {head_sha}
+    while True:
+        bases = {
+            b.base
+            for b in bundles
+            if b.kind == "delta" and b.base is not None and b.sha in covered and b.base not in covered
+        }
+        if not bases:
+            return covered
+        covered |= bases
+
+
+def compaction_deletes(bundles: list[Bundle], head_sha: str, new_key: str) -> list[Bundle]:
+    """Bundles a compaction to full(head_sha) may delete: the head's chain (its links and old
+    fulls) plus garbage whose tip the new full covers. Fork losers and anything another head's
+    chain needs are left for doctor --repair."""
+    chain = bundle_chain(bundles, head_sha)
+    needed_elsewhere = {
+        b.key
+        for other in head_bundles(bundles)
+        if other.sha != head_sha
+        for b in bundle_chain(bundles, other.sha)
+    }
+    covered = covered_shas(bundles, head_sha)
+    garbage = {b.key: b for b in chain_garbage(bundles)}
+    deletes = {b.key: b for b in chain if b.key != new_key and b.key not in needed_elsewhere}
+    deletes.update({key: b for key, b in garbage.items() if key != new_key and b.sha in covered})
+    return list(deletes.values())
+
+
 def head_refs(listing: dict[str, list[Bundle]]) -> dict[str, str]:
     """ref -> head sha for a listing taken with list_all_bundles; the refs a client sees."""
     return {ref: head.sha for ref, bundles in sorted(listing.items()) if (head := pick_head(bundles))}
@@ -217,12 +258,6 @@ def upload_bundle(repo: Repo, ref: str, sha: str, local_path: Path, base: str | 
     repo.bucket.blob(key).upload_from_filename(str(local_path))
     logger.debug("uploaded bundle %s", key)
     return key
-
-
-def download_bundle(repo: Repo, ref: str, sha: str, local_path: Path) -> None:
-    key = repo.key(ref, f"{sha}.bundle")
-    repo.bucket.blob(key).download_to_filename(str(local_path))
-    logger.debug("downloaded bundle %s", key)
 
 
 def download_blob(repo: Repo, key: str, local_path: Path) -> None:

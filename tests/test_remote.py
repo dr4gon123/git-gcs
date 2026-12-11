@@ -5,7 +5,7 @@ import subprocess
 from datetime import timedelta
 
 import pytest
-from conftest import commit, run_git
+from conftest import commit, make_bundle, make_chain, run_git
 
 from git_gcs import gcs, remote
 from git_gcs.infra import Config
@@ -45,29 +45,8 @@ def _record_uploads(monkeypatch):
     return calls
 
 
-def _bundle(work_dir, name, *revs):
-    path = work_dir / name
-    run_git(work_dir, "bundle", "create", str(path), *revs)
-    return path
-
-
 def _upload(repo, ref, filename, path):
     repo.bucket.blob(repo.key(ref, filename)).upload_from_filename(str(path))
-
-
-def _make_chain(work_dir, names):
-    """Commit the names in order, creating a full bundle of the first commit and a delta per step.
-
-    Returns (shas, {storage filename: local bundle path}) following the base-in-key convention.
-    """
-    shas, files = [], {}
-    for i, name in enumerate(names):
-        shas.append(commit(work_dir, name))
-        prefix = "" if i == 0 else f"{shas[i - 1]}-"
-        files[f"{prefix}{shas[-1]}.bundle"] = _bundle(
-            work_dir, f"chain-{i}.bundle", "main" if i == 0 else f"{shas[i - 1]}..main"
-        )
-    return shas, files
 
 
 def test_push_fetch_roundtrip(repo, conf, work_dir, clone_dir, monkeypatch):
@@ -254,6 +233,18 @@ def test_push_no_op_at_head(repo, conf, work_dir, monkeypatch):
     assert set(repo.bucket.objects) == before
 
 
+def test_push_no_op_sets_head_when_unset(repo, conf, work_dir):
+    """Every successful push leaves HEAD pointing at dst (spec §3 step 8), no-op or not."""
+    commit(work_dir, "a")
+    _push(repo, conf, "refs/heads/main:refs/heads/main")
+    del repo.bucket.objects["my-repo/HEAD"]  # HEAD lost, e.g. wiped by another client's cleanup
+    assert gcs.get_head(repo) is None
+
+    assert _push(repo, conf, "refs/heads/main:refs/heads/main") == "ok refs/heads/main"
+
+    assert gcs.get_head(repo) == "refs/heads/main"  # the no-op still leaves HEAD pointing at main
+
+
 def test_push_fast_forward_appends_delta(repo, conf, work_dir):
     first = commit(work_dir, "a")
     _push(repo, conf, "refs/heads/main:refs/heads/main")
@@ -336,7 +327,7 @@ def test_push_stale_compaction_guess_falls_back_to_delta(repo, work_dir, monkeyp
         shas.append(commit(work_dir, n))
         _push(repo, conf, "refs/heads/main:refs/heads/main")
     third = shas[-1]
-    compacted = _bundle(work_dir, "compacted.bundle", "main")  # another client's full of the head
+    compacted = make_bundle(work_dir, "compacted.bundle", "main")  # another client's full of the head
     fourth = commit(work_dir, "d")
 
     real_list = gcs.list_ref_bundles
@@ -394,10 +385,10 @@ def test_push_self_heals_broken_chain(repo, conf, work_dir):
 
 
 def test_fetch_prefers_full_of_head(repo, conf, work_dir, clone_dir, monkeypatch):
-    shas, files = _make_chain(work_dir, ["a", "b", "c"])
+    shas, files = make_chain(work_dir, ["a", "b", "c"])
     for filename, path in files.items():
         _upload(repo, "refs/heads/main", filename, path)
-    full = _bundle(work_dir, "head.bundle", "main")  # e.g. a compaction leftover full of the head
+    full = make_bundle(work_dir, "head.bundle", "main")  # e.g. a compaction leftover full of the head
     _upload(repo, "refs/heads/main", f"{shas[-1]}.bundle", full)
 
     monkeypatch.chdir(clone_dir)
@@ -410,7 +401,7 @@ def test_fetch_prefers_full_of_head(repo, conf, work_dir, clone_dir, monkeypatch
 
 
 def test_fetch_skips_present_prefix(repo, conf, work_dir, clone_dir, monkeypatch):
-    shas, files = _make_chain(work_dir, ["a", "b", "c"])
+    shas, files = make_chain(work_dir, ["a", "b", "c"])
     _upload(repo, "refs/heads/main", f"{shas[0]}.bundle", files[f"{shas[0]}.bundle"])
     _upload(repo, "refs/heads/main", f"{shas[0]}-{shas[1]}.bundle", files[f"{shas[0]}-{shas[1]}.bundle"])
     monkeypatch.chdir(clone_dir)
@@ -427,14 +418,14 @@ def test_fetch_skips_present_prefix(repo, conf, work_dir, clone_dir, monkeypatch
 
 
 def test_fetch_shares_history_across_refs(repo, conf, work_dir, clone_dir, monkeypatch):
-    shas, files = _make_chain(work_dir, ["a", "b", "c"])
+    shas, files = make_chain(work_dir, ["a", "b", "c"])
     for filename, path in files.items():
         _upload(repo, "refs/heads/main", filename, path)
     monkeypatch.chdir(clone_dir)
     remote.fetch_ref(repo, "refs/heads/main", shas[-1], _ref_bundles(repo, "refs/heads/main"), URI)
 
     tip = commit(work_dir, "d")
-    link = _bundle(work_dir, "d.bundle", f"{shas[-1]}..main")
+    link = make_bundle(work_dir, "d.bundle", f"{shas[-1]}..main")
     for filename, path in files.items():
         _upload(repo, "refs/heads/other", filename, path)
     _upload(repo, "refs/heads/other", f"{shas[-1]}-{tip}.bundle", link)
@@ -448,7 +439,7 @@ def test_fetch_shares_history_across_refs(repo, conf, work_dir, clone_dir, monke
 
 
 def test_fetch_reports_gap(repo, conf, work_dir, clone_dir, monkeypatch):
-    shas, files = _make_chain(work_dir, ["a", "b", "c"])
+    shas, files = make_chain(work_dir, ["a", "b", "c"])
     _upload(repo, "refs/heads/main", f"{shas[0]}.bundle", files[f"{shas[0]}.bundle"])
     # the middle link is missing: nothing provides shas[1], so the chain cannot be applied
     _upload(repo, "refs/heads/main", f"{shas[1]}-{shas[2]}.bundle", files[f"{shas[1]}-{shas[2]}.bundle"])
@@ -460,7 +451,7 @@ def test_fetch_reports_gap(repo, conf, work_dir, clone_dir, monkeypatch):
 
 
 def test_fetch_cleans_up_temp_refs_after_failure(repo, conf, work_dir, tmp_path, monkeypatch):
-    shas, files = _make_chain(work_dir, ["a", "b", "c", "d"])
+    shas, files = make_chain(work_dir, ["a", "b", "c", "d"])
     for filename, path in files.items():
         _upload(repo, "refs/heads/main", filename, path)
     repo.bucket.blob(repo.key("refs/heads/main", f"{shas[1]}-{shas[2]}.bundle")).upload_from_string("garbage")

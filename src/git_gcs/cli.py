@@ -7,12 +7,13 @@ import tempfile
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 from google.api_core import exceptions as gcs_exceptions
 from google.auth.exceptions import GoogleAuthError
 
 from git_gcs import gcs
-from git_gcs.infra import init_logging
+from git_gcs.infra import Config, ConfigLoadError, init_logging
 from git_gcs.remote import git, has_object
 
 
@@ -20,7 +21,7 @@ from git_gcs.remote import git, has_object
 class ChainHealth:
     """Listing-only health verdict for one ref's bundle graph (spec §7)."""
 
-    state: str  # healthy | redundant | fork | gap | garbage
+    state: Literal["healthy", "redundant", "fork", "gap", "garbage"]
     winner: gcs.Bundle | None  # what clients see: the head (pick_newest tie-break)
     chain: list[gcs.Bundle] = field(default_factory=list)  # the winner's chain, oldest first
     extra: list[gcs.Bundle] = field(default_factory=list)  # bundles --repair deletes
@@ -42,27 +43,21 @@ def chain_health(bundles: list[gcs.Bundle], deep_bad: dict[str, str] | None = No
     heads = {b.sha for b in gcs.head_bundles(effective)}
     garbage = gcs.chain_garbage(effective)
     if len(heads) > 1:
-        return ChainHealth("fork", winner, chain, _off_chain(effective, chain))
+        return ChainHealth("fork", winner, chain, gcs.chain_off_winner(effective, chain))
     if chain[0].kind == "delta":  # the walk stopped at a missing base: fetching fails mid-walk
-        return ChainHealth("gap", winner, chain, _off_chain(effective, chain))
+        return ChainHealth("gap", winner, chain, gcs.chain_off_winner(effective, chain))
     if not deep_bad and not garbage:
         return ChainHealth("healthy", winner, chain)
-    if not deep_bad and _covered_links(effective, winner.sha, garbage):
+    if not deep_bad and _links_are_covered(effective, winner.sha, garbage):
         return ChainHealth("redundant", winner, chain, garbage)
-    return ChainHealth("garbage", winner, chain, [*_off_chain(effective, chain), *bad])
+    return ChainHealth("garbage", winner, chain, [*gcs.chain_off_winner(effective, chain), *bad])
 
 
-def _off_chain(bundles: list[gcs.Bundle], chain: list[gcs.Bundle]) -> list[gcs.Bundle]:
-    """Bundles on no head's chain: garbage, loser chains, broken sub-chains."""
-    keep = {b.key for b in chain}
-    return [b for b in bundles if b.key not in keep]
-
-
-def _covered_links(bundles: list[gcs.Bundle], head_sha: str, garbage: list[gcs.Bundle]) -> bool:
+def _links_are_covered(bundles: list[gcs.Bundle], head_sha: str, garbage: list[gcs.Bundle]) -> bool:
     """Whether every garbage bundle is an old-chain link a full of the head supersedes (the
     mid-compaction leftover shape): tips covered by the head, broken deltas are not links."""
     tips = {b.sha for b in bundles}
-    covered = _covered_shas(bundles, head_sha)
+    covered = gcs.covered_shas(bundles, head_sha)
     links = all(b.sha in covered and (b.kind == "full" or b.base in tips) for b in garbage)
     return links and any(b.kind == "full" and b.sha == head_sha for b in bundles)
 
@@ -89,14 +84,18 @@ def check_head(repo: gcs.Repo, refs: dict[str, str]) -> None:
         pass
 
 
+def _shape(bundles: list[gcs.Bundle]) -> str:
+    """`N full(s) + M delta(s)` — a chain's shape, as report lines spell it (spec §5, §7)."""
+    fulls = sum(b.kind == "full" for b in bundles)
+    deltas = len(bundles) - fulls
+    return f"{fulls} full{'s' if fulls != 1 else ''} + {deltas} delta{'s' if deltas != 1 else ''}"
+
+
 def _chain_line(ref: str, health: ChainHealth) -> str:
     """Report line per spec §7: `ref -> head [chain: N full(s) + M delta(s)]`; a fork names the
     winner explicitly, since what clients see is a pick_newest decision, not a structural given."""
-    fulls = sum(b.kind == "full" for b in health.chain)
-    deltas = len(health.chain) - fulls
-    counts = f"{fulls} full{'s' if fulls != 1 else ''} + {deltas} delta{'s' if deltas != 1 else ''}"
     sha = health.winner.sha[:12] if health.winner else "(none)"
-    line = f"  {ref} -> {sha} [chain: {counts}]"
+    line = f"  {ref} -> {sha} [chain: {_shape(health.chain)}]"
     if health.state == "fork":
         line += f" [fork: clients see {sha}]"
     return line
@@ -132,8 +131,9 @@ def check_chains(
                     f"  {ref}: a full of head {sha} covers {len(health.extra)} old link(s); --repair finishes the compaction"
                 )
             case _:
+                # health.extra already folds deep-mismatch bundles into the garbage count
                 print(
-                    f"  GARBAGE: {ref} has {len(health.extra) + len(bad)} bundle(s) on no head's chain; --repair deletes them"
+                    f"  GARBAGE: {ref} has {len(health.extra)} bundle(s) on no head's chain; --repair deletes them"
                 )
         for key, reason in sorted(bad.items()):
             print(f"    DEEP MISMATCH: {key} ({reason})")
@@ -279,39 +279,6 @@ def delete_branch_cmd(args: argparse.Namespace) -> None:
     delete_branch(gcs.Repo.from_uri(args.uri), f"refs/heads/{args.branch}", args.lock_ttl)
 
 
-def _covered_shas(bundles: list[gcs.Bundle], head_sha: str) -> set[str]:
-    """SHAs a full of head_sha provides per the ref's own delta graph: the head tip plus,
-    transitively, the bases of deltas ending at covered tips."""
-    covered = {head_sha}
-    while True:
-        bases = {
-            b.base
-            for b in bundles
-            if b.kind == "delta" and b.base is not None and b.sha in covered and b.base not in covered
-        }
-        if not bases:
-            return covered
-        covered |= bases
-
-
-def _compaction_deletes(bundles: list[gcs.Bundle], head_sha: str, new_key: str) -> list[gcs.Bundle]:
-    """Bundles a compaction to full(head_sha) may delete: the head's chain (its links and old
-    fulls) plus garbage whose tip the new full covers. Fork losers and anything another head's
-    chain needs are left for doctor --repair."""
-    chain = gcs.bundle_chain(bundles, head_sha)
-    needed_elsewhere = {
-        b.key
-        for other in gcs.head_bundles(bundles)
-        if other.sha != head_sha
-        for b in gcs.bundle_chain(bundles, other.sha)
-    }
-    covered = _covered_shas(bundles, head_sha)
-    garbage = {b.key: b for b in gcs.chain_garbage(bundles)}
-    deletes = {b.key: b for b in chain if b.key != new_key and b.key not in needed_elsewhere}
-    deletes.update({key: b for key, b in garbage.items() if key != new_key and b.sha in covered})
-    return list(deletes.values())
-
-
 def _compact_ref(repo: gcs.Repo, ref: str, bundles: list[gcs.Bundle], lock_ttl: int, dry_run: bool) -> None:
     head = gcs.pick_head(bundles)
     if head is None:  # unreachable for real data: hiding every head would need a base/tip cycle
@@ -328,9 +295,12 @@ def _compact_ref(repo: gcs.Repo, ref: str, bundles: list[gcs.Bundle], lock_ttl: 
         print(f"{ref}: local repo lacks tip {head.sha[:12]}; skipping")
         return
     if dry_run:
-        deletes = _compaction_deletes(bundles, head.sha, repo.key(ref, f"{head.sha}.bundle"))
+        deletes = gcs.compaction_deletes(bundles, head.sha, repo.key(ref, f"{head.sha}.bundle"))
         size = sum(b.size for b in deletes)
-        print(f"{ref}: would compact {len(deletes)} bundles ({size} bytes) into full {head.sha[:12]}")
+        print(
+            f"{ref}: {_shape(deletes)}, would compact {len(deletes)} bundles ({size} bytes) "
+            f"into full {head.sha[:12]}"
+        )
         return
     # Build the full from this clone exactly like a push does (pinned temp ref trick), then
     # upload-then-delete under the lock: never moves the head, crash-safe, a re-run finishes.
@@ -347,7 +317,7 @@ def _compact_ref(repo: gcs.Repo, ref: str, bundles: list[gcs.Bundle], lock_ttl: 
                     now = fresh_head.sha[:12] if fresh_head else "(none)"
                     print(f"{ref}: skipped, head moved during compaction (now {now}); re-run to finish")
                     return
-                deletes = _compaction_deletes(fresh, head.sha, repo.key(ref, f"{head.sha}.bundle"))
+                deletes = gcs.compaction_deletes(fresh, head.sha, repo.key(ref, f"{head.sha}.bundle"))
                 if not deletes:
                     print(f"{ref}: already compact (1 full, 0 deltas)")
                     return
@@ -375,9 +345,15 @@ def compact_repo(repo: gcs.Repo, lock_ttl: int, dry_run: bool = False) -> None:
             print(f"{ref}: skipped, {ex}")
 
 
+def compact_lock_ttl(explicit: int | None) -> int:
+    """compact's effective lock TTL (spec §5): --lock-ttl when passed, else the same Config.lock_ttl
+    a push uses — GIT_REMOTE_GCS_LOCK_TTL is honored via Config.from_env()."""
+    return explicit if explicit is not None else Config.from_env().lock_ttl
+
+
 def compact_cmd(args: argparse.Namespace) -> None:
     repo = gcs.Repo.from_uri(args.uri)
-    compact_repo(repo, lock_ttl=args.lock_ttl, dry_run=args.dry_run)
+    compact_repo(repo, lock_ttl=compact_lock_ttl(args.lock_ttl), dry_run=args.dry_run)
 
 
 def branch_name(value: str) -> str:
@@ -421,7 +397,12 @@ def create_parser() -> argparse.ArgumentParser:
     compact_parser.add_argument(
         "--dry-run", action="store_true", help="Report chains without uploading or deleting"
     )
-    compact_parser.add_argument("--lock-ttl", type=int, default=60, help="Lock TTL in seconds (default: 60)")
+    compact_parser.add_argument(
+        "--lock-ttl",
+        type=int,
+        default=None,
+        help="Lock TTL in seconds (default: GIT_REMOTE_GCS_LOCK_TTL, or 60)",
+    )
     compact_parser.set_defaults(func=compact_cmd)
 
     protect_parser = subparsers.add_parser("protect", help="Protect a branch")
@@ -448,5 +429,5 @@ def main() -> None:
     args = create_parser().parse_args()
     try:
         args.func(args)
-    except (ValueError, gcs.RefLockError, GoogleAuthError) as ex:
+    except (ValueError, ConfigLoadError, gcs.RefLockError, GoogleAuthError) as ex:
         sys.exit(f"Error: {ex}")

@@ -5,7 +5,7 @@ import os
 import subprocess
 import uuid
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -190,6 +190,50 @@ def commit(cwd: Path, name: str) -> str:
     run_git(cwd, "add", name)
     run_git(cwd, "commit", "-q", "-m", name)
     return run_git(cwd, "rev-parse", "HEAD")
+
+
+def plant(repo, ref, tip, base=None):
+    """Plant a bundle key: a full for tip, or a delta link base->tip when base is given."""
+    name = f"{tip}.bundle" if base is None else f"{base}-{tip}.bundle"
+    key = repo.key(ref, name)
+    repo.bucket.blob(key).upload_from_string("")
+    return key
+
+
+def make_bundle(work_dir, name, *revs):
+    path = work_dir / name
+    run_git(work_dir, "bundle", "create", str(path), *revs)
+    return path
+
+
+def age_object(repo, key, seconds):
+    """Backdate an object so pick_newest / stale-lock logic sees it as older."""
+    obj = repo.bucket.objects[key]
+    obj.time_created -= timedelta(seconds=seconds)
+    obj.updated -= timedelta(seconds=seconds)
+
+
+def make_chain(work_dir, names):
+    """Commit the names in order, creating a full bundle of the first commit and a delta per step.
+
+    Returns (shas, {storage filename: local bundle path}) following the base-in-key convention.
+    """
+    shas, files = [], {}
+    for i, name in enumerate(names):
+        shas.append(commit(work_dir, name))
+        prefix = "" if i == 0 else f"{shas[i - 1]}-"
+        files[f"{prefix}{shas[-1]}.bundle"] = make_bundle(
+            work_dir, f"chain-{i}.bundle", "main" if i == 0 else f"{shas[i - 1]}..main"
+        )
+    return shas, files
+
+
+def upload_chain(repo, ref, work_dir, names):
+    """make_chain, with every produced bundle uploaded to ref."""
+    shas, files = make_chain(work_dir, names)
+    for filename, path in files.items():
+        repo.bucket.blob(repo.key(ref, filename)).upload_from_filename(str(path))
+    return shas, files
 
 
 @pytest.fixture
