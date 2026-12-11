@@ -173,6 +173,64 @@ def test_clone_fanout_bounded_by_max_chain(work_dir, uri, repo, tmp_path, monkey
     assert run_git(tmp_path / "clone", "rev-parse", "HEAD") == shas[-1]
 
 
+def test_doctor_repairs_manufactured_fork(work_dir, uri, repo, tmp_path):
+    commit(work_dir, "a")
+    run_git(work_dir, "push", "-q", "origin", "main")
+    commit(work_dir, "b")
+    run_git(work_dir, "push", "-q", "origin", "main")  # chain: full(a) + delta(a->b), head b
+
+    # manufacture the crash-mid-delete fork: a full of an unrelated tip planted next to the chain
+    third = commit(work_dir, "c")
+    run_git(work_dir, "branch", "forkpoint", third)  # bundle create refuses bare SHAs
+    fork_bundle = tmp_path / "fork.bundle"
+    run_git(work_dir, "bundle", "create", str(fork_bundle), "forkpoint")
+    repo.bucket.blob(repo.key("refs/heads/main", f"{third}.bundle")).upload_from_filename(str(fork_bundle))
+    assert gcs.list_refs(repo) == {"refs/heads/main": third}  # pick_newest's winner is what clients see
+
+    res = subprocess.run(
+        ["git-gcs", "doctor", uri, "--repair"], cwd=work_dir, capture_output=True, text=True, check=True
+    )
+    assert f"Kept fork winner {third[:12]}" in res.stdout
+
+    bundles = gcs.list_ref_bundles(repo, "refs/heads/main")
+    assert [(b.kind, b.sha) for b in bundles] == [("full", third)]  # one healthy minimal chain
+    run_git(work_dir, "branch", "-D", "forkpoint")
+
+    run_git(tmp_path, "clone", "-q", uri, "clone")  # a second client fetches the winner
+    assert run_git(tmp_path / "clone", "rev-parse", "HEAD") == third
+    assert (tmp_path / "clone" / "c").read_text() == "c"
+
+
+def test_doctor_deep_checks_real_bundles(work_dir, uri, repo):
+    commit(work_dir, "a")
+    run_git(work_dir, "push", "-q", "origin", "main")
+    commit(work_dir, "b")
+    run_git(work_dir, "push", "-q", "origin", "main")  # real git-built full + delta
+
+    res = subprocess.run(
+        ["git-gcs", "doctor", uri, "--deep"], cwd=work_dir, capture_output=True, text=True, check=True
+    )
+    assert "All chains healthy." in res.stdout and "DEEP MISMATCH" not in res.stdout
+
+    delta = next(b for b in gcs.list_ref_bundles(repo, "refs/heads/main") if b.kind == "delta")
+    repo.bucket.blob(delta.key).upload_from_string(b"corrupt")  # same key, garbage bytes
+
+    res = subprocess.run(
+        ["git-gcs", "doctor", uri, "--deep"], cwd=work_dir, capture_output=True, text=True, check=True
+    )
+    assert delta.key in res.stdout and "DEEP MISMATCH" in res.stdout
+
+    subprocess.run(
+        ["git-gcs", "doctor", uri, "--deep", "--repair"],
+        cwd=work_dir,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    remaining = [b.key for b in gcs.list_ref_bundles(repo, "refs/heads/main")]
+    assert delta.key not in remaining and len(remaining) == 1  # the corrupt object is gone
+
+
 def test_lock_is_exclusive(bucket, run_prefix):
     # The unit tests rely on FakeBucket behaving like GCS here, so check it against the API.
     # Releasing a lock that someone else took over is only covered by the unit tests:
