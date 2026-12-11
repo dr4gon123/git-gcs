@@ -89,14 +89,18 @@ def check_head(repo: gcs.Repo, refs: dict[str, str]) -> None:
         pass
 
 
+def _shape(bundles: list[gcs.Bundle]) -> str:
+    """`N full(s) + M delta(s)` — a chain's shape, as report lines spell it (spec §5, §7)."""
+    fulls = sum(b.kind == "full" for b in bundles)
+    deltas = len(bundles) - fulls
+    return f"{fulls} full{'s' if fulls != 1 else ''} + {deltas} delta{'s' if deltas != 1 else ''}"
+
+
 def _chain_line(ref: str, health: ChainHealth) -> str:
     """Report line per spec §7: `ref -> head [chain: N full(s) + M delta(s)]`; a fork names the
     winner explicitly, since what clients see is a pick_newest decision, not a structural given."""
-    fulls = sum(b.kind == "full" for b in health.chain)
-    deltas = len(health.chain) - fulls
-    counts = f"{fulls} full{'s' if fulls != 1 else ''} + {deltas} delta{'s' if deltas != 1 else ''}"
     sha = health.winner.sha[:12] if health.winner else "(none)"
-    line = f"  {ref} -> {sha} [chain: {counts}]"
+    line = f"  {ref} -> {sha} [chain: {_shape(health.chain)}]"
     if health.state == "fork":
         line += f" [fork: clients see {sha}]"
     return line
@@ -330,7 +334,10 @@ def _compact_ref(repo: gcs.Repo, ref: str, bundles: list[gcs.Bundle], lock_ttl: 
     if dry_run:
         deletes = _compaction_deletes(bundles, head.sha, repo.key(ref, f"{head.sha}.bundle"))
         size = sum(b.size for b in deletes)
-        print(f"{ref}: would compact {len(deletes)} bundles ({size} bytes) into full {head.sha[:12]}")
+        print(
+            f"{ref}: {_shape(deletes)}, would compact {len(deletes)} bundles ({size} bytes) "
+            f"into full {head.sha[:12]}"
+        )
         return
     # Build the full from this clone exactly like a push does (pinned temp ref trick), then
     # upload-then-delete under the lock: never moves the head, crash-safe, a re-run finishes.
