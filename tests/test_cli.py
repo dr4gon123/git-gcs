@@ -418,6 +418,9 @@ def test_deep_flags_delta_whose_header_base_differs_from_key(repo, work_dir, cap
 
     out = capsys.readouterr().out
     assert f"DEEP MISMATCH: {key} (prerequisite(s) ['{shas[0]}'] != base {shas[1][:12]}" in out
+    # the flagged bundle is garbage once, not twice: chain_health already folds deep mismatches
+    # into extra, so the report must not add the deep-mismatch count again
+    assert f"GARBAGE: {ref} has 1 bundle(s) on no head's chain; --repair deletes them" in out
     remaining = sorted(b.key.rpartition("/")[2] for b in gcs.list_ref_bundles(repo, ref))
     assert remaining == sorted([f"{shas[0]}.bundle", f"{shas[0]}-{shas[1]}.bundle"])  # live chain stays
 

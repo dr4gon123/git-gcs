@@ -136,8 +136,9 @@ def check_chains(
                     f"  {ref}: a full of head {sha} covers {len(health.extra)} old link(s); --repair finishes the compaction"
                 )
             case _:
+                # health.extra already folds deep-mismatch bundles into the garbage count
                 print(
-                    f"  GARBAGE: {ref} has {len(health.extra) + len(bad)} bundle(s) on no head's chain; --repair deletes them"
+                    f"  GARBAGE: {ref} has {len(health.extra)} bundle(s) on no head's chain; --repair deletes them"
                 )
         for key, reason in sorted(bad.items()):
             print(f"    DEEP MISMATCH: {key} ({reason})")
