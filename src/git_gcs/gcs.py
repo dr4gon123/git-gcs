@@ -219,12 +219,6 @@ def upload_bundle(repo: Repo, ref: str, sha: str, local_path: Path, base: str | 
     return key
 
 
-def download_bundle(repo: Repo, ref: str, sha: str, local_path: Path) -> None:
-    key = repo.key(ref, f"{sha}.bundle")
-    repo.bucket.blob(key).download_to_filename(str(local_path))
-    logger.debug("downloaded bundle %s", key)
-
-
 def download_blob(repo: Repo, key: str, local_path: Path) -> None:
     """Download by exact key — delta links carry their base in the key (<base>-<tip>.bundle)."""
     repo.bucket.blob(key).download_to_filename(str(local_path))
