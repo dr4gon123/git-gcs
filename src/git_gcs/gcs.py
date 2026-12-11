@@ -1,7 +1,8 @@
 """
 Storage layout in GCS:
     <prefix>/HEAD                              - contains the default branch ref
-    <prefix>/<ref>/<sha>.bundle                - git bundle for a ref, e.g. refs/heads/main
+    <prefix>/<ref>/<sha>.bundle                - full bundle (chain root) for a ref, e.g. refs/heads/main
+    <prefix>/<ref>/<base>-<sha>.bundle         - delta bundle (chain link), base is its prerequisite
     <prefix>/<ref>/LOCK.lock                   - lock for concurrent push protection
     <prefix>/<ref>/PROTECTED                   - marker for protected branches
 """
@@ -10,11 +11,13 @@ import json
 import logging
 import os
 import re
+import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 
 from google.api_core import exceptions as gcs_exceptions
 from google.cloud import storage
@@ -22,6 +25,7 @@ from google.cloud import storage
 logger = logging.getLogger(__name__)
 
 SHA_RE = re.compile(r"[0-9a-f]{40}")
+BUNDLE_KEY_RE = re.compile(r"^([0-9a-f]{40})(?:-([0-9a-f]{40}))?\.bundle$")
 LOCK_NAME = "LOCK.lock"
 PROTECTED_NAME = "PROTECTED"
 
@@ -47,9 +51,12 @@ class Repo:
 @dataclass(frozen=True)
 class Bundle:
     ref: str
-    sha: str
+    sha: str  # the tip
+    kind: Literal["full", "delta"]
+    base: str | None  # fulls are chain roots (base=None), deltas extend their base
     key: str
     updated: datetime
+    size: int  # object size in bytes
 
 
 @dataclass(frozen=True)
@@ -92,10 +99,20 @@ def _rel(repo: Repo, key: str) -> str:
 
 def _parse_bundle(repo: Repo, blob: storage.Blob) -> Bundle | None:
     ref, _, filename = _rel(repo, blob.name).rpartition("/")
-    sha = filename.removesuffix(".bundle")
-    if not filename.endswith(".bundle") or not SHA_RE.fullmatch(sha) or not is_valid_ref(ref):
+    match = BUNDLE_KEY_RE.fullmatch(filename) if is_valid_ref(ref) else None
+    if not match:
         return None
-    return Bundle(ref=ref, sha=sha, key=blob.name, updated=blob.updated)
+    # <base>-<tip>.bundle: the delta's sha is its tip; a full key has no base group
+    base = match.group(1) if match.group(2) else None
+    return Bundle(
+        ref=ref,
+        sha=match.group(2) or match.group(1),
+        kind="delta" if base else "full",
+        base=base,
+        key=blob.name,
+        updated=blob.updated,
+        size=blob.size or 0,
+    )
 
 
 def list_all_bundles(repo: Repo) -> dict[str, list[Bundle]]:
@@ -113,11 +130,115 @@ def list_ref_bundles(repo: Repo, ref: str) -> list[Bundle]:
 
 
 def pick_newest(bundles: list[Bundle]) -> Bundle:
+    """Newest bundle by updated — the fork tie-breaker for pick_head, nothing else."""
     return max(bundles, key=lambda b: b.updated)
 
 
+def head_bundles(bundles: list[Bundle]) -> list[Bundle]:
+    """Bundles whose tip no delta on the ref uses as a base — the structural heads.
+
+    Bundles sharing one tip are one head, not a fork: a full-of-head plus a delta ending at it
+    (e.g. a mid-compaction leftover) reconstruct the same head.
+    """
+    bases = {b.base for b in bundles if b.kind == "delta"}
+    return [b for b in bundles if b.sha not in bases]
+
+
+def pick_head(bundles: list[Bundle]) -> Bundle | None:
+    """A ref's head: the tip no delta uses as a base; on a fork (>= 2 heads) pick_newest decides."""
+    if heads := head_bundles(bundles):
+        return pick_newest(heads)
+    return None  # unreachable for real data: a base/tip cycle would be needed to hide every head
+
+
+def bundle_chain(bundles: list[Bundle], tip: str) -> list[Bundle]:
+    """The chain ending at tip, walked back to its root full and returned oldest bundle first.
+
+    Each step prefers a full of the tip, then a delta whose base the ref provides; a gap ends the
+    walk with the delta whose base is missing included. A tip no bundle provides yields [].
+    """
+    by_tip: dict[str, list[Bundle]] = {}
+    for bundle in bundles:
+        by_tip.setdefault(bundle.sha, []).append(bundle)
+    chain: list[Bundle] = []
+    seen: set[str] = set()
+    while tip not in seen and tip in by_tip:
+        seen.add(tip)
+        candidates = by_tip[tip]
+        link = (
+            next((b for b in candidates if b.kind == "full"), None)  # a chain root ends the walk
+            or next((b for b in candidates if b.kind == "delta" and b.base in by_tip), None)  # provided link
+            or next((b for b in candidates if b.kind == "delta"), None)  # else the gap itself, walk ends
+        )
+        if link is None:
+            break
+        chain.append(link)
+        if link.kind == "delta":
+            tip = link.base
+    chain.reverse()
+    return chain
+
+
+def chain_gaps(bundles: list[Bundle]) -> list[Bundle]:
+    """Deltas whose base no bundle on the ref provides — a broken chain (glossary: gap)."""
+    tips = {b.sha for b in bundles}
+    return [b for b in bundles if b.kind == "delta" and b.base not in tips]
+
+
+def chain_garbage(bundles: list[Bundle]) -> list[Bundle]:
+    """Bundles on no head's chain (glossary: garbage) — invisible to clients, safe to delete."""
+    reachable = {b.key for head in head_bundles(bundles) for b in bundle_chain(bundles, head.sha)}
+    return [b for b in bundles if b.key not in reachable]
+
+
+def chain_off_winner(bundles: list[Bundle], winner_chain: list[Bundle]) -> list[Bundle]:
+    """Bundles not on the winner's chain: garbage, loser chains, broken sub-chains. Unlike
+    chain_garbage (which keeps anything ANY head's chain needs), this judges against one chain:
+    a fork loser lies on its own head's chain, so chain_garbage keeps it and this drops it."""
+    keep = {b.key for b in winner_chain}
+    return [b for b in bundles if b.key not in keep]
+
+
+def covered_shas(bundles: list[Bundle], head_sha: str) -> set[str]:
+    """SHAs a full of head_sha provides per the ref's own delta graph: the head tip plus,
+    transitively, the bases of deltas ending at covered tips."""
+    covered = {head_sha}
+    while True:
+        bases = {
+            b.base
+            for b in bundles
+            if b.kind == "delta" and b.base is not None and b.sha in covered and b.base not in covered
+        }
+        if not bases:
+            return covered
+        covered |= bases
+
+
+def compaction_deletes(bundles: list[Bundle], head_sha: str, new_key: str) -> list[Bundle]:
+    """Bundles a compaction to full(head_sha) may delete: the head's chain (its links and old
+    fulls) plus garbage whose tip the new full covers. Fork losers and anything another head's
+    chain needs are left for doctor --repair."""
+    chain = bundle_chain(bundles, head_sha)
+    needed_elsewhere = {
+        b.key
+        for other in head_bundles(bundles)
+        if other.sha != head_sha
+        for b in bundle_chain(bundles, other.sha)
+    }
+    covered = covered_shas(bundles, head_sha)
+    garbage = {b.key: b for b in chain_garbage(bundles)}
+    deletes = {b.key: b for b in chain if b.key != new_key and b.key not in needed_elsewhere}
+    deletes.update({key: b for key, b in garbage.items() if key != new_key and b.sha in covered})
+    return list(deletes.values())
+
+
+def head_refs(listing: dict[str, list[Bundle]]) -> dict[str, str]:
+    """ref -> head sha for a listing taken with list_all_bundles; the refs a client sees."""
+    return {ref: head.sha for ref, bundles in sorted(listing.items()) if (head := pick_head(bundles))}
+
+
 def list_refs(repo: Repo) -> dict[str, str]:
-    return {ref: pick_newest(bundles).sha for ref, bundles in sorted(list_all_bundles(repo).items())}
+    return head_refs(list_all_bundles(repo))
 
 
 def get_head(repo: Repo) -> str | None:
@@ -132,23 +253,43 @@ def set_head(repo: Repo, ref: str) -> None:
     logger.debug("set HEAD -> %s", ref)
 
 
-def upload_bundle(repo: Repo, ref: str, sha: str, local_path: Path) -> str:
-    key = repo.key(ref, f"{sha}.bundle")
+def upload_bundle(repo: Repo, ref: str, sha: str, local_path: Path, base: str | None = None) -> str:
+    key = repo.key(ref, f"{base}-{sha}.bundle" if base else f"{sha}.bundle")
     repo.bucket.blob(key).upload_from_filename(str(local_path))
     logger.debug("uploaded bundle %s", key)
     return key
 
 
-def download_bundle(repo: Repo, ref: str, sha: str, local_path: Path) -> None:
-    key = repo.key(ref, f"{sha}.bundle")
+def download_blob(repo: Repo, key: str, local_path: Path) -> None:
+    """Download by exact key — delta links carry their base in the key (<base>-<tip>.bundle)."""
     repo.bucket.blob(key).download_to_filename(str(local_path))
-    logger.debug("downloaded bundle %s", key)
+    logger.debug("downloaded %s", key)
 
 
 def delete_blob(repo: Repo, key: str) -> None:
     with suppress(gcs_exceptions.NotFound):
         repo.bucket.blob(key).delete()
     logger.debug("deleted %s", key)
+
+
+def read_bundle_header(repo: Repo, key: str) -> tuple[list[str], list[str]]:
+    """(prerequisite shas, ref shas) from the bundle at key's plain-text header: lines before the
+    blank line, `-<sha> <comment>` prerequisites and `<sha> <refname>` refs. The PACK after the
+    blank line is never read; the ref *name* is not returned (temp refs make it cosmetic)."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = Path(tmpdir) / "bundle"
+        download_blob(repo, key, path)
+        prereqs: list[str] = []
+        ref_shas: list[str] = []
+        for raw in path.read_bytes().split(b"\n"):
+            if not raw.strip() or raw.startswith(b"PACK"):
+                break  # the empty line ends the header
+            line = raw.decode("ascii", errors="ignore")
+            if line.startswith("-"):
+                prereqs.append(line[1:41])
+            elif SHA_RE.fullmatch(line[:40]):
+                ref_shas.append(line[:40])
+        return prereqs, ref_shas
 
 
 def delete_ref(repo: Repo, ref: str) -> None:

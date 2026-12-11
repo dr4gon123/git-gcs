@@ -1,18 +1,57 @@
 # pyright: basic
 
 import itertools
+import os
 import subprocess
+import uuid
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 from google.api_core import exceptions as gcs_exceptions
+from google.cloud import storage
 
 from git_gcs import gcs
 from git_gcs.infra import Config
 
 _generations = itertools.count(1)
+
+# Integration targets (spec §8): STORAGE_EMULATOR_HOST selects the fake-gcs-server,
+# GIT_GCS_TEST_BUCKET real GCS (never creating the bucket); with neither set the
+# integration tests are skipped.
+EMULATOR_ENV = "STORAGE_EMULATOR_HOST"
+TEST_BUCKET_ENV = "GIT_GCS_TEST_BUCKET"
+TEST_PROJECT_ENV = "GIT_GCS_TEST_PROJECT"
+DEFAULT_TEST_PROJECT = "git-gcs"
+FAKE_BUCKET = "git-remote-gcs-test"
+NO_TARGET_SKIP_REASON = (
+    "needs an integration target: set STORAGE_EMULATOR_HOST (fake) or GIT_GCS_TEST_BUCKET (real GCS)"
+)
+REAL_ONLY_SKIP_REASON = "fake-gcs-server ignores delete-time if_generation_match"
+
+
+def integration_target() -> str | None:
+    """The integration target selected by the environment: "fake", "real" or None."""
+    if os.environ.get(EMULATOR_ENV):
+        return "fake"
+    if os.environ.get(TEST_BUCKET_ENV):
+        return "real"
+    return None
+
+
+def pytest_collection_modifyitems(config, items):
+    # Green policy (spec §10): integration tests need a target env var, and real-only
+    # tests skip visibly on the fake target (and without any) with the documented reason.
+    target = integration_target()
+    skip_no_target = pytest.mark.skip(reason=NO_TARGET_SKIP_REASON)
+    skip_real_only = pytest.mark.skip(reason=REAL_ONLY_SKIP_REASON)
+    for item in items:
+        if item.get_closest_marker("real_gcs_only"):
+            if target != "real":
+                item.add_marker(skip_real_only)
+        elif target is None and item.get_closest_marker("integration"):
+            item.add_marker(skip_no_target)
 
 
 @dataclass
@@ -56,6 +95,10 @@ class FakeBlob:
     def download_as_text(self):
         return self._current().data.decode()
 
+    @property
+    def size(self) -> int:
+        return len(self._current().data)
+
     def download_to_filename(self, filename):
         Path(filename).write_bytes(self._current().data)
 
@@ -98,6 +141,43 @@ def conf() -> Config:
     return Config(verbose=False, lock_ttl=60)
 
 
+def _purge_prefix(bucket, prefix: str) -> None:
+    """Best-effort teardown: delete every blob under `prefix`, ignoring API errors."""
+    try:
+        blobs = list(bucket.list_blobs(prefix=prefix))
+    except gcs_exceptions.GoogleAPIError:
+        return
+    for blob in blobs:
+        try:
+            blob.delete()
+        except gcs_exceptions.GoogleAPIError:
+            continue
+
+
+@pytest.fixture(scope="session")
+def bucket() -> storage.Bucket:
+    target = integration_target()
+    if target is None:
+        pytest.skip(NO_TARGET_SKIP_REASON)
+    if target == "real":
+        # the scratch bucket is pre-provisioned, never create it (spec §10)
+        project = os.environ.get(TEST_PROJECT_ENV, DEFAULT_TEST_PROJECT)
+        return storage.Client(project=project).bucket(os.environ[TEST_BUCKET_ENV])
+    client = storage.Client()
+    try:
+        return client.create_bucket(FAKE_BUCKET)
+    except gcs_exceptions.Conflict:
+        return client.bucket(FAKE_BUCKET)
+
+
+@pytest.fixture(scope="session")
+def run_prefix(bucket) -> str:
+    """Per-run UUID prefix isolating this run in the shared bucket, purged on teardown."""
+    prefix = uuid.uuid4().hex
+    yield prefix
+    _purge_prefix(bucket, prefix)
+
+
 def run_git(cwd: Path, *args: str) -> str:
     res = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=False)
     if res.returncode != 0:
@@ -110,6 +190,50 @@ def commit(cwd: Path, name: str) -> str:
     run_git(cwd, "add", name)
     run_git(cwd, "commit", "-q", "-m", name)
     return run_git(cwd, "rev-parse", "HEAD")
+
+
+def plant(repo, ref, tip, base=None):
+    """Plant a bundle key: a full for tip, or a delta link base->tip when base is given."""
+    name = f"{tip}.bundle" if base is None else f"{base}-{tip}.bundle"
+    key = repo.key(ref, name)
+    repo.bucket.blob(key).upload_from_string("")
+    return key
+
+
+def make_bundle(work_dir, name, *revs):
+    path = work_dir / name
+    run_git(work_dir, "bundle", "create", str(path), *revs)
+    return path
+
+
+def age_object(repo, key, seconds):
+    """Backdate an object so pick_newest / stale-lock logic sees it as older."""
+    obj = repo.bucket.objects[key]
+    obj.time_created -= timedelta(seconds=seconds)
+    obj.updated -= timedelta(seconds=seconds)
+
+
+def make_chain(work_dir, names):
+    """Commit the names in order, creating a full bundle of the first commit and a delta per step.
+
+    Returns (shas, {storage filename: local bundle path}) following the base-in-key convention.
+    """
+    shas, files = [], {}
+    for i, name in enumerate(names):
+        shas.append(commit(work_dir, name))
+        prefix = "" if i == 0 else f"{shas[i - 1]}-"
+        files[f"{prefix}{shas[-1]}.bundle"] = make_bundle(
+            work_dir, f"chain-{i}.bundle", "main" if i == 0 else f"{shas[i - 1]}..main"
+        )
+    return shas, files
+
+
+def upload_chain(repo, ref, work_dir, names):
+    """make_chain, with every produced bundle uploaded to ref."""
+    shas, files = make_chain(work_dir, names)
+    for filename, path in files.items():
+        repo.bucket.blob(repo.key(ref, filename)).upload_from_filename(str(path))
+    return shas, files
 
 
 @pytest.fixture

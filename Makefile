@@ -1,4 +1,4 @@
-.PHONY: help sync test test-integration fake-gcs lint fmt clean build dist check-dist publish
+.PHONY: help sync test test-integration test-real-gcs test-all fake-gcs lint fmt clean build dist check-dist publish
 
 # unset venv: prevent uv from complaining about already being in a virtual env
 # (uv has its own .venv folder)
@@ -15,6 +15,14 @@ test: ## run tests, integration tests are skipped without a fake GCS server
 
 test-integration: ## run all tests against the fake GCS server started with `make fake-gcs`
 	STORAGE_EMULATOR_HOST=http://localhost:4443 uv run pytest tests/
+
+test-real-gcs: ## run all tests against the real GCS scratch bucket (needs ADC credentials, bucket `git-gcs-test-scratch`)
+	GIT_GCS_TEST_BUCKET=git-gcs-test-scratch uv run pytest tests/
+
+test-all: ## run unit, fake GCS (needs `make fake-gcs` running) and real GCS tests
+	$(MAKE) test
+	$(MAKE) test-integration
+	$(MAKE) test-real-gcs
 
 fake-gcs: ## start an in-memory fake GCS server on port 4443 (brew install fake-gcs-server)
 	# TZ=UTC: fake-gcs-server uses the local offset in timestamps, google-cloud-storage only parses "Z"

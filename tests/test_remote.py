@@ -1,18 +1,52 @@
 # pyright: basic
 
 import io
+import subprocess
 from datetime import timedelta
 
 import pytest
-from conftest import commit, run_git
+from conftest import commit, make_bundle, make_chain, run_git
 
 from git_gcs import gcs, remote
+from git_gcs.infra import Config
 
 URI = "gcs://bucket/my-repo"
 
 
 def _push(repo, conf, refspec):
     return remote.push_refspec(repo, conf, URI, refspec)
+
+
+def _ref_bundles(repo, ref):
+    return gcs.list_all_bundles(repo).get(ref, [])
+
+
+def _record_downloads(monkeypatch):
+    real = gcs.download_blob
+    keys: list[str] = []
+
+    def spy(repo, key, path):
+        keys.append(key)
+        real(repo, key, path)
+
+    monkeypatch.setattr(gcs, "download_blob", spy)
+    return keys
+
+
+def _record_uploads(monkeypatch):
+    real = gcs.upload_bundle
+    calls: list[tuple[str, str, str | None]] = []
+
+    def spy(repo, ref, sha, path, base=None):
+        calls.append((ref, sha, base))
+        return real(repo, ref, sha, path, base)
+
+    monkeypatch.setattr(gcs, "upload_bundle", spy)
+    return calls
+
+
+def _upload(repo, ref, filename, path):
+    repo.bucket.blob(repo.key(ref, filename)).upload_from_filename(str(path))
 
 
 def test_push_fetch_roundtrip(repo, conf, work_dir, clone_dir, monkeypatch):
@@ -23,8 +57,21 @@ def test_push_fetch_roundtrip(repo, conf, work_dir, clone_dir, monkeypatch):
     assert [k for k in repo.bucket.objects if k.endswith("LOCK.lock")] == []
 
     monkeypatch.chdir(clone_dir)
-    remote.fetch_ref(repo, "refs/heads/main", sha)
+    remote.fetch_ref(repo, "refs/heads/main", sha, _ref_bundles(repo, "refs/heads/main"), URI)
     assert run_git(clone_dir, "cat-file", "-t", sha) == "commit"
+
+
+def test_fetch_fast_path_skips_downloads(repo, conf, work_dir, clone_dir, monkeypatch):
+    sha = commit(work_dir, "a")
+    assert _push(repo, conf, "refs/heads/main:refs/heads/main") == "ok refs/heads/main"
+    monkeypatch.chdir(clone_dir)
+    remote.fetch_ref(repo, "refs/heads/main", sha, _ref_bundles(repo, "refs/heads/main"), URI)
+    assert run_git(clone_dir, "cat-file", "-t", sha) == "commit"
+
+    # the second fetch finds the head locally: zero downloads
+    keys = _record_downloads(monkeypatch)
+    remote.fetch_ref(repo, "refs/heads/main", sha, _ref_bundles(repo, "refs/heads/main"), URI)
+    assert keys == []
 
 
 def test_non_fast_forward_rejected(repo, conf, work_dir):
@@ -89,6 +136,41 @@ def test_push_blocked_by_fresh_lock(repo, conf, work_dir):
     assert "\n" not in status
 
 
+def test_push_bare_sha_refspec(repo, conf, work_dir):
+    sha = commit(work_dir, "a")
+
+    assert _push(repo, conf, f"{sha}:refs/heads/x") == "ok refs/heads/x"
+    assert gcs.list_refs(repo) == {"refs/heads/x": sha}
+
+
+def test_push_cleans_up_temp_refs(repo, conf, work_dir):
+    commit(work_dir, "a")
+    assert _push(repo, conf, "refs/heads/main:refs/heads/main") == "ok refs/heads/main"
+    commit(work_dir, "b")
+    assert _push(repo, conf, "refs/heads/main:refs/heads/main") == "ok refs/heads/main"
+    run_git(work_dir, "checkout", "-q", "--orphan", "other")
+    commit(work_dir, "c")
+    assert _push(repo, conf, "+refs/heads/other:refs/heads/main") == "ok refs/heads/main"
+
+    # the pinned temp ref (refs/gcs-temp/push-<uuid>) never outlives the push, any outcome
+    assert run_git(work_dir, "for-each-ref", "refs/gcs-temp") == ""
+
+
+def test_push_cleans_up_temp_refs_after_bundle_failure(repo, conf, work_dir, monkeypatch):
+    real_git = remote.git
+
+    def failing_git(*args):
+        if args[:2] == ("bundle", "create"):
+            raise subprocess.CalledProcessError(128, "git bundle create")
+        return real_git(*args)
+
+    monkeypatch.setattr(remote, "git", failing_git)
+    commit(work_dir, "a")
+
+    assert _push(repo, conf, "refs/heads/main:refs/heads/main").startswith("error")
+    assert run_git(work_dir, "for-each-ref", "refs/gcs-temp") == ""
+
+
 def test_push_fails_if_lock_lost_during_upload(repo, conf, work_dir, monkeypatch):
     commit(work_dir, "a")
     upload = gcs.upload_bundle
@@ -105,17 +187,291 @@ def test_push_fails_if_lock_lost_during_upload(repo, conf, work_dir, monkeypatch
     assert gcs.acquire_lock(repo, "refs/heads/main", ttl=60) is None
 
 
+def test_push_lock_lost_during_delta_upload_leaves_fork(repo, conf, work_dir, monkeypatch):
+    commit(work_dir, "a")
+    _push(repo, conf, "refs/heads/main:refs/heads/main")
+    base = commit(work_dir, "b")
+    _push(repo, conf, "refs/heads/main:refs/heads/main")  # chain: full(a) + delta(a-b)
+    commit(work_dir, "c")
+    fake = "e" * 40  # where the client that took over the lock pushed from the same base
+
+    upload = gcs.upload_bundle
+
+    def _upload_and_lose_lock(repo, ref, sha, path, base=None):
+        repo.bucket.blob(repo.key(ref, f"{base}-{fake}.bundle")).upload_from_string("x")
+        key = upload(repo, ref, sha, path, base)
+        del repo.bucket.objects[repo.key(ref, gcs.LOCK_NAME)]
+        gcs.acquire_lock(repo, ref, ttl=60)
+        return key
+
+    monkeypatch.setattr(gcs, "upload_bundle", _upload_and_lose_lock)
+
+    assert "lock expired during upload" in _push(repo, conf, "refs/heads/main:refs/heads/main")
+    # the disowned delta stays (kept bundles): it forked the chain; doctor resolves it later
+    bundles = _ref_bundles(repo, "refs/heads/main")
+    assert f"{base}-{fake}.bundle" in {b.key.rpartition("/")[2] for b in bundles}
+    assert len(gcs.head_bundles(bundles)) == 2
+    assert gcs.chain_gaps(bundles) == []
+
+
 def test_invalid_refspec(repo, conf):
     assert _push(repo, conf, "refs/heads/main") == "error refs/heads/main invalid refspec"
     assert _push(repo, conf, "refs/heads/main:refs/heads/../x") == "error refs/heads/../x invalid refspec"
 
 
-def test_fetch_fails_on_corrupt_bundle(repo, work_dir):
+def test_push_no_op_at_head(repo, conf, work_dir, monkeypatch):
+    commit(work_dir, "a")
+    _push(repo, conf, "refs/heads/main:refs/heads/main")
+    before = set(repo.bucket.objects)
+    uploads = _record_uploads(monkeypatch)
+
+    assert _push(repo, conf, "refs/heads/main:refs/heads/main") == "ok refs/heads/main"
+    assert _push(repo, conf, "+refs/heads/main:refs/heads/main") == "ok refs/heads/main"
+    # nothing uploaded for a head-equal push, forced or not (git bundle create refuses empty
+    # ranges); the lock is taken and released, leaving the stored bundles untouched
+    assert uploads == []
+    assert set(repo.bucket.objects) == before
+
+
+def test_push_no_op_sets_head_when_unset(repo, conf, work_dir):
+    """Every successful push leaves HEAD pointing at dst (spec §3 step 8), no-op or not."""
+    commit(work_dir, "a")
+    _push(repo, conf, "refs/heads/main:refs/heads/main")
+    del repo.bucket.objects["my-repo/HEAD"]  # HEAD lost, e.g. wiped by another client's cleanup
+    assert gcs.get_head(repo) is None
+
+    assert _push(repo, conf, "refs/heads/main:refs/heads/main") == "ok refs/heads/main"
+
+    assert gcs.get_head(repo) == "refs/heads/main"  # the no-op still leaves HEAD pointing at main
+
+
+def test_push_fast_forward_appends_delta(repo, conf, work_dir):
+    first = commit(work_dir, "a")
+    _push(repo, conf, "refs/heads/main:refs/heads/main")
+    second = commit(work_dir, "b")
+    before = set(repo.bucket.objects)
+
+    assert _push(repo, conf, "refs/heads/main:refs/heads/main") == "ok refs/heads/main"
+
+    bundles = {b.sha: b for b in _ref_bundles(repo, "refs/heads/main")}
+    assert set(bundles) == {first, second}
+    assert (bundles[first].kind, bundles[first].base) == ("full", None)
+    assert (bundles[second].kind, bundles[second].base) == ("delta", first)
+    # append-only: exactly the delta link was added, nothing deleted
+    assert set(repo.bucket.objects) == before | {repo.key("refs/heads/main", f"{first}-{second}.bundle")}
+
+
+def test_push_at_chain_threshold_becomes_compaction(repo, work_dir, monkeypatch):
+    conf = Config(verbose=False, lock_ttl=60, max_chain=3)
+    shas = []
+    for n in "abc":
+        shas.append(commit(work_dir, n))
+        _push(repo, conf, "refs/heads/main:refs/heads/main")
+    first, second, third = shas
+    assert {(b.kind, b.sha) for b in _ref_bundles(repo, "refs/heads/main")} == {
+        ("full", first),
+        ("delta", second),
+        ("delta", third),
+    }
+    uploads = _record_uploads(monkeypatch)
+    fourth = commit(work_dir, "d")
+
+    assert _push(repo, conf, "refs/heads/main:refs/heads/main") == "ok refs/heads/main"
+
+    # the push that would reach the threshold IS the compaction (spec §5): one full uploaded,
+    # no delta at all, the entire old chain deleted
+    assert uploads == [("refs/heads/main", fourth, None)]
+    assert [(b.kind, b.sha) for b in _ref_bundles(repo, "refs/heads/main")] == [("full", fourth)]
+    assert gcs.list_refs(repo) == {"refs/heads/main": fourth}
+
+
+def test_push_one_below_threshold_appends_delta(repo, work_dir, monkeypatch):
+    conf = Config(verbose=False, lock_ttl=60, max_chain=3)
+    first = commit(work_dir, "a")
+    _push(repo, conf, "refs/heads/main:refs/heads/main")
+    second = commit(work_dir, "b")
+    _push(repo, conf, "refs/heads/main:refs/heads/main")
+    uploads = _record_uploads(monkeypatch)
+    third = commit(work_dir, "c")
+
+    assert _push(repo, conf, "refs/heads/main:refs/heads/main") == "ok refs/heads/main"
+
+    # one delta below the threshold: a plain delta append, no compaction
+    assert uploads == [("refs/heads/main", third, second)]
+    assert {(b.kind, b.sha) for b in _ref_bundles(repo, "refs/heads/main")} == {
+        ("full", first),
+        ("delta", second),
+        ("delta", third),
+    }
+
+
+def test_push_zero_max_chain_keeps_appending_deltas(repo, work_dir):
+    conf = Config(verbose=False, lock_ttl=60, max_chain=0)
+    shas = []
+    for n in "abcde":
+        shas.append(commit(work_dir, n))
+        _push(repo, conf, "refs/heads/main:refs/heads/main")
+
+    # 0 disables auto-compaction: deltas accumulate past any threshold
+    assert {(b.kind, b.sha) for b in _ref_bundles(repo, "refs/heads/main")} == {
+        ("full", shas[0]),
+        *[("delta", s) for s in shas[1:]],
+    }
+    assert gcs.list_refs(repo) == {"refs/heads/main": shas[-1]}
+
+
+def test_push_stale_compaction_guess_falls_back_to_delta(repo, work_dir, monkeypatch):
+    conf = Config(verbose=False, lock_ttl=60, max_chain=3)
+    shas = []
+    for n in "abc":
+        shas.append(commit(work_dir, n))
+        _push(repo, conf, "refs/heads/main:refs/heads/main")
+    third = shas[-1]
+    compacted = make_bundle(work_dir, "compacted.bundle", "main")  # another client's full of the head
+    fourth = commit(work_dir, "d")
+
+    real_list = gcs.list_ref_bundles
+
+    def list_then_compact(r, ref):
+        # a concurrent client compacts right after our pre-lock read; we still see the stale listing
+        bundles = real_list(r, ref)
+        key = gcs.upload_bundle(r, ref, third, compacted)
+        for old in bundles:
+            if old.key != key:
+                gcs.delete_blob(r, old.key)
+        return bundles
+
+    monkeypatch.setattr(gcs, "list_ref_bundles", list_then_compact)
+
+    assert _push(repo, conf, "refs/heads/main:refs/heads/main") == "ok refs/heads/main"
+
+    # the stale guess fell back to a plain delta on top of the compacted chain
+    assert {(b.kind, b.sha) for b in _ref_bundles(repo, "refs/heads/main")} == {
+        ("full", third),
+        ("delta", fourth),
+    }
+
+
+def test_push_force_resets_chain(repo, conf, work_dir):
+    commit(work_dir, "a")
+    _push(repo, conf, "refs/heads/main:refs/heads/main")
+    commit(work_dir, "b")
+    _push(repo, conf, "refs/heads/main:refs/heads/main")  # chain: full(a) + delta(a-b)
+    run_git(work_dir, "checkout", "-q", "--orphan", "other")
+    diverged = commit(work_dir, "c")
+
+    assert _push(repo, conf, "+refs/heads/other:refs/heads/main") == "ok refs/heads/main"
+    assert gcs.list_refs(repo) == {"refs/heads/main": diverged}
+    # upload-then-delete: the old chain's fulls and deltas are wiped, one fresh full remains
+    assert [b.key for b in _ref_bundles(repo, "refs/heads/main")] == [
+        repo.key("refs/heads/main", f"{diverged}.bundle")
+    ]
+
+
+def test_push_self_heals_broken_chain(repo, conf, work_dir):
+    first = commit(work_dir, "a")
+    _push(repo, conf, "refs/heads/main:refs/heads/main")
+    # a delta whose base nothing provides, e.g. from a crash mid-delete on a force reset
+    orphan = "f" * 40
+    repo.bucket.blob(repo.key("refs/heads/main", f"{orphan}-{first}.bundle")).upload_from_string("x")
+    second = commit(work_dir, "b")
+
+    assert _push(repo, conf, "refs/heads/main:refs/heads/main") == "ok refs/heads/main"
+    # the gapped chain is never extended by a delta: the push resets it to one fresh full
+    assert [b.key for b in _ref_bundles(repo, "refs/heads/main")] == [
+        repo.key("refs/heads/main", f"{second}.bundle")
+    ]
+    assert gcs.list_refs(repo) == {"refs/heads/main": second}
+
+
+def test_fetch_prefers_full_of_head(repo, conf, work_dir, clone_dir, monkeypatch):
+    shas, files = make_chain(work_dir, ["a", "b", "c"])
+    for filename, path in files.items():
+        _upload(repo, "refs/heads/main", filename, path)
+    full = make_bundle(work_dir, "head.bundle", "main")  # e.g. a compaction leftover full of the head
+    _upload(repo, "refs/heads/main", f"{shas[-1]}.bundle", full)
+
+    monkeypatch.chdir(clone_dir)
+    keys = _record_downloads(monkeypatch)
+    remote.fetch_ref(repo, "refs/heads/main", shas[-1], _ref_bundles(repo, "refs/heads/main"), URI)
+
+    # one download replaces the whole chain walk
+    assert keys == [repo.key("refs/heads/main", f"{shas[-1]}.bundle")]
+    assert run_git(clone_dir, "cat-file", "-t", shas[-1]) == "commit"
+
+
+def test_fetch_skips_present_prefix(repo, conf, work_dir, clone_dir, monkeypatch):
+    shas, files = make_chain(work_dir, ["a", "b", "c"])
+    _upload(repo, "refs/heads/main", f"{shas[0]}.bundle", files[f"{shas[0]}.bundle"])
+    _upload(repo, "refs/heads/main", f"{shas[0]}-{shas[1]}.bundle", files[f"{shas[0]}-{shas[1]}.bundle"])
+    monkeypatch.chdir(clone_dir)
+    remote.fetch_ref(repo, "refs/heads/main", shas[1], _ref_bundles(repo, "refs/heads/main"), URI)
+    assert run_git(clone_dir, "for-each-ref", "refs/gcs-temp") == ""  # scratch refs never leak
+
+    _upload(repo, "refs/heads/main", f"{shas[1]}-{shas[2]}.bundle", files[f"{shas[1]}-{shas[2]}.bundle"])
+    keys = _record_downloads(monkeypatch)
+    remote.fetch_ref(repo, "refs/heads/main", shas[2], _ref_bundles(repo, "refs/heads/main"), URI)
+
+    # only the link the client is missing is downloaded
+    assert keys == [repo.key("refs/heads/main", f"{shas[1]}-{shas[2]}.bundle")]
+    assert run_git(clone_dir, "cat-file", "-t", shas[2]) == "commit"
+
+
+def test_fetch_shares_history_across_refs(repo, conf, work_dir, clone_dir, monkeypatch):
+    shas, files = make_chain(work_dir, ["a", "b", "c"])
+    for filename, path in files.items():
+        _upload(repo, "refs/heads/main", filename, path)
+    monkeypatch.chdir(clone_dir)
+    remote.fetch_ref(repo, "refs/heads/main", shas[-1], _ref_bundles(repo, "refs/heads/main"), URI)
+
+    tip = commit(work_dir, "d")
+    link = make_bundle(work_dir, "d.bundle", f"{shas[-1]}..main")
+    for filename, path in files.items():
+        _upload(repo, "refs/heads/other", filename, path)
+    _upload(repo, "refs/heads/other", f"{shas[-1]}-{tip}.bundle", link)
+
+    keys = _record_downloads(monkeypatch)
+    remote.fetch_ref(repo, "refs/heads/other", tip, _ref_bundles(repo, "refs/heads/other"), URI)
+
+    # main's objects complete other's chain prefix: only its last link is downloaded
+    assert keys == [repo.key("refs/heads/other", f"{shas[-1]}-{tip}.bundle")]
+    assert run_git(clone_dir, "cat-file", "-t", tip) == "commit"
+
+
+def test_fetch_reports_gap(repo, conf, work_dir, clone_dir, monkeypatch):
+    shas, files = make_chain(work_dir, ["a", "b", "c"])
+    _upload(repo, "refs/heads/main", f"{shas[0]}.bundle", files[f"{shas[0]}.bundle"])
+    # the middle link is missing: nothing provides shas[1], so the chain cannot be applied
+    _upload(repo, "refs/heads/main", f"{shas[1]}-{shas[2]}.bundle", files[f"{shas[1]}-{shas[2]}.bundle"])
+    monkeypatch.chdir(clone_dir)
+
+    with pytest.raises(remote.FetchError) as ex:
+        remote.fetch_ref(repo, "refs/heads/main", shas[-1], _ref_bundles(repo, "refs/heads/main"), URI)
+    assert str(ex.value) == f"chain for refs/heads/main is broken at {shas[-1]}; run git-gcs doctor {URI}"
+
+
+def test_fetch_cleans_up_temp_refs_after_failure(repo, conf, work_dir, tmp_path, monkeypatch):
+    shas, files = make_chain(work_dir, ["a", "b", "c", "d"])
+    for filename, path in files.items():
+        _upload(repo, "refs/heads/main", filename, path)
+    repo.bucket.blob(repo.key("refs/heads/main", f"{shas[1]}-{shas[2]}.bundle")).upload_from_string("garbage")
+
+    broken = tmp_path / "broken-clone"
+    run_git(tmp_path, "init", "-q", "-b", "main", broken.name)
+    monkeypatch.chdir(broken)
+    with pytest.raises(remote.FetchError):
+        remote.fetch_ref(repo, "refs/heads/main", shas[-1], _ref_bundles(repo, "refs/heads/main"), URI)
+    # the first two links were applied and left scratch refs; the failure still cleans them up
+    assert run_git(broken, "for-each-ref", "refs/gcs-temp") == ""
+
+
+def test_fetch_fails_on_corrupt_bundle(repo, work_dir, clone_dir, monkeypatch):
     sha = "a" * 40
     repo.bucket.blob(f"my-repo/refs/heads/main/{sha}.bundle").upload_from_string("garbage")
+    monkeypatch.chdir(clone_dir)
 
     with pytest.raises(remote.FetchError):
-        remote.fetch_ref(repo, "refs/heads/main", sha)
+        remote.fetch_ref(repo, "refs/heads/main", sha, _ref_bundles(repo, "refs/heads/main"), URI)
 
 
 def test_option_cmd():
