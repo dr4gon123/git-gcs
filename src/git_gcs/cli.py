@@ -191,7 +191,7 @@ def _compact_ref(repo: gcs.Repo, ref: str, bundles: list[gcs.Bundle], lock_ttl: 
                 if not deletes:
                     print(f"{ref}: already compact (1 full, 0 deltas)")
                     return
-                new_key = gcs.upload_bundle(repo, ref, head.sha, path)
+                gcs.upload_bundle(repo, ref, head.sha, path)
                 if not gcs.holds_lock(repo, lock):
                     print(f"{ref}: lock lost during upload; deletes skipped, re-run to finish")
                     return

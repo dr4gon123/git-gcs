@@ -137,7 +137,7 @@ def test_protected_branch(work_dir, uri):
 def test_compact_then_clone(work_dir, uri, repo, tmp_path):
     commit(work_dir, "a")
     run_git(work_dir, "push", "-q", "origin", "main")
-    second = commit(work_dir, "b")
+    commit(work_dir, "b")
     run_git(work_dir, "push", "-q", "origin", "main")
     run_git(tmp_path, "clone", "-q", uri, "early")  # a client stuck on the old head
     third = commit(work_dir, "c")
