@@ -254,6 +254,18 @@ def test_push_no_op_at_head(repo, conf, work_dir, monkeypatch):
     assert set(repo.bucket.objects) == before
 
 
+def test_push_no_op_sets_head_when_unset(repo, conf, work_dir):
+    """Every successful push leaves HEAD pointing at dst (spec §3 step 8), no-op or not."""
+    commit(work_dir, "a")
+    _push(repo, conf, "refs/heads/main:refs/heads/main")
+    del repo.bucket.objects["my-repo/HEAD"]  # HEAD lost, e.g. wiped by another client's cleanup
+    assert gcs.get_head(repo) is None
+
+    assert _push(repo, conf, "refs/heads/main:refs/heads/main") == "ok refs/heads/main"
+
+    assert gcs.get_head(repo) == "refs/heads/main"  # the no-op still leaves HEAD pointing at main
+
+
 def test_push_fast_forward_appends_delta(repo, conf, work_dir):
     first = commit(work_dir, "a")
     _push(repo, conf, "refs/heads/main:refs/heads/main")
