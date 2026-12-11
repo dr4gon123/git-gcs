@@ -212,6 +212,44 @@ def test_compact_skips_forks(repo, work_dir, capsys):
     assert set(repo.bucket.objects) == before  # fork losers are doctor's business, not compaction's
 
 
+def test_doctor_report_lines_are_chain_aware(repo, capsys):
+    _plant(repo, "refs/heads/main", "a" * 40)
+    _plant(repo, "refs/heads/main", "b" * 40, base="a" * 40)
+    _plant(repo, "refs/heads/main", "c" * 40, base="b" * 40)
+    _plant(repo, "refs/heads/wip", "e" * 40)
+    gcs.protect_ref(repo, "refs/heads/main")
+    gcs.set_head(repo, "refs/heads/main")
+
+    cli.doctor(repo, repair=False, lock_ttl=60, clear_locks=False, deep=False)
+
+    out = capsys.readouterr().out
+    assert f"  refs/heads/main -> {'c' * 12} [chain: 1 full + 2 deltas] [PROTECTED]" in out
+    assert f"  refs/heads/wip -> {'e' * 12} [chain: 1 full + 0 deltas]" in out
+    assert "All chains healthy." in out
+    assert "No stale locks found." in out  # check_head/check_locks sections unchanged
+    assert "HEAD -> refs/heads/main" in out
+
+
+def test_doctor_report_line_names_fork_winner(repo, capsys):
+    _plant(repo, "refs/heads/main", "a" * 40)
+    _plant(repo, "refs/heads/main", "b" * 40, base="a" * 40)
+    _age(repo, repo.key("refs/heads/main", f"{'a' * 40}-{'b' * 40}.bundle"), 30)
+    _plant(repo, "refs/heads/main", "d" * 40)  # the newest head: what clients see
+
+    cli.doctor(repo, repair=False, lock_ttl=60, clear_locks=False, deep=False)
+
+    out = capsys.readouterr().out
+    assert f"  refs/heads/main -> {'d' * 12} [chain: 1 full + 0 deltas] [fork: clients see {'d' * 12}]" in out
+    assert "FORK:" in out and "has 2 heads" in out
+
+
+def test_doctor_empty_repo(repo, capsys):
+    cli.doctor(repo, repair=False, lock_ttl=60, clear_locks=False, deep=False)
+
+    out = capsys.readouterr().out
+    assert "No refs found. Repository appears empty." in out
+
+
 def test_doctor_keeps_stale_locks_by_default(repo):
     lock = _stale_lock(repo)
 
@@ -228,13 +266,97 @@ def test_doctor_clears_stale_locks(repo):
     assert not gcs.holds_lock(repo, lock)
 
 
-def test_doctor_delete_bundle_keeps_what_clients_see(repo):
-    older, newer = "a" * 40, "b" * 40
-    repo.bucket.blob(f"my-repo/refs/heads/main/{newer}.bundle").upload_from_string("")
-    repo.bucket.blob(f"my-repo/refs/heads/main/{older}.bundle").upload_from_string("")
-    repo.bucket.objects[f"my-repo/refs/heads/main/{older}.bundle"].updated -= timedelta(seconds=10)
-    assert gcs.list_refs(repo) == {"refs/heads/main": newer}
+def test_repair_fork_keeps_pick_newest_winner_and_deletes_loser_chain(repo, capsys):
+    ref = "refs/heads/main"
+    _plant(repo, ref, "a" * 40)
+    _plant(repo, ref, "b" * 40, base="a" * 40)
+    _age(repo, repo.key(ref, f"{'a' * 40}-{'b' * 40}.bundle"), 30)
+    d = _plant(repo, ref, "d" * 40)  # newest head: the winner clients already see
 
-    cli.check_conflicts(repo, delete_extra=True, lock_ttl=60)
+    cli.check_chains(repo, gcs.list_all_bundles(repo), repair=True, lock_ttl=60, deep=False)
 
-    assert [b.sha for b in gcs.list_ref_bundles(repo, "refs/heads/main")] == [newer]
+    assert [b.key for b in gcs.list_ref_bundles(repo, ref)] == [d]  # only the winner's chain stays
+    assert f"Kept fork winner {'d' * 12}" in capsys.readouterr().out
+    assert gcs.list_refs(repo) == {ref: "d" * 40}  # the head never moved
+
+
+def test_repair_deletes_covered_links_and_keeps_live_chain(repo, capsys):
+    ref = "refs/heads/main"
+    _plant(repo, ref, "a" * 40)
+    ab = _plant(repo, ref, "b" * 40, base="a" * 40)
+    _plant(repo, ref, "b" * 40)  # a full of b: covers link a->b, but c extends the chain past it
+    c = _plant(repo, ref, "c" * 40, base="b" * 40)  # uncovered link: the live chain, stays
+
+    cli.check_chains(repo, gcs.list_all_bundles(repo), repair=True, lock_ttl=60, deep=False)
+
+    remaining = sorted(b.key for b in gcs.list_ref_bundles(repo, ref))
+    assert remaining == sorted([c, repo.key(ref, f"{'b' * 40}.bundle")])  # full of b + live link
+    assert ab not in remaining  # the covered link went
+    assert "Deleted 2 garbage bundle(s)" in capsys.readouterr().out
+
+
+def test_repair_redundant_finishes_compaction(repo, capsys):
+    ref = "refs/heads/main"
+    _plant(repo, ref, "a" * 40)
+    _plant(repo, ref, "b" * 40, base="a" * 40)
+    _plant(repo, ref, "c" * 40, base="b" * 40)
+    _plant(repo, ref, "c" * 40)  # crashed compaction: full of the head, links not yet deleted
+
+    cli.check_chains(repo, gcs.list_all_bundles(repo), repair=True, lock_ttl=60, deep=False)
+
+    keys = [b.key.rpartition("/")[2] for b in gcs.list_ref_bundles(repo, ref)]
+    assert keys == [f"{'c' * 40}.bundle"]
+    assert "Finished the compaction: deleted 3 covered link(s)" in capsys.readouterr().out
+
+
+def test_repair_garbage_deletes_orphans(repo, capsys):
+    ref = "refs/heads/main"
+    _plant(repo, ref, "a" * 40)
+    _plant(repo, ref, "b" * 40, base="a" * 40)
+    orphan = _plant(repo, ref, "b" * 40, base=ORPHAN)  # invisible to clients
+
+    cli.check_chains(repo, gcs.list_all_bundles(repo), repair=True, lock_ttl=60, deep=False)
+
+    assert orphan not in [b.key for b in gcs.list_ref_bundles(repo, ref)]
+    assert "Deleted 1 garbage bundle(s)" in capsys.readouterr().out
+
+
+def test_repair_gap_reports_unreachable_head_and_self_heal(repo, capsys):
+    ref = "refs/heads/main"
+    c = _plant(repo, ref, "c" * 40, base=ORPHAN)  # base nothing provides: fetch fails mid-walk
+    junk = _plant(repo, ref, "c" * 40, base="b" * 40)  # a broken sub-chain on no head's chain
+    d = _plant(repo, ref, "d" * 40, base="c" * 40)  # the head, planted last: pick_newest's winner
+
+    cli.check_chains(repo, gcs.list_all_bundles(repo), repair=True, lock_ttl=60, deep=False)
+
+    keys = sorted(b.key for b in gcs.list_ref_bundles(repo, ref))
+    assert keys == sorted([c, d])  # the head's broken chain is kept (reported, not fixable)...
+    assert junk not in keys  # ...while the off-chain broken sub-chain went
+    out = capsys.readouterr().out
+    assert f"Head {'d' * 12} is unreachable (gap), not fixable; next push self-heals" in out
+    assert "Deleted 1 broken bundle(s); next push self-heals" in out
+
+
+def test_repair_skipped_on_lock_error(repo, capsys):
+    ref = "refs/heads/main"
+    _plant(repo, ref, "a" * 40)
+    _plant(repo, ref, "b" * 40, base="a" * 40)
+    orphan = _plant(repo, ref, "b" * 40, base=ORPHAN)
+    gcs.acquire_lock(repo, ref, ttl=60)  # a fresh foreign lock blocks the repair
+
+    cli.check_chains(repo, gcs.list_all_bundles(repo), repair=True, lock_ttl=60, deep=False)
+
+    assert orphan in [b.key for b in gcs.list_ref_bundles(repo, ref)]  # nothing deleted
+    assert "Skipped: failed to acquire ref lock" in capsys.readouterr().out
+
+
+def test_repair_healthy_ref_is_untouched(repo, capsys):
+    ref = "refs/heads/main"
+    keys = [_plant(repo, ref, "a" * 40), _plant(repo, ref, "b" * 40, base="a" * 40)]
+    before = dict(repo.bucket.objects)
+
+    cli.check_chains(repo, gcs.list_all_bundles(repo), repair=True, lock_ttl=60, deep=False)
+
+    assert sorted(b.key for b in gcs.list_ref_bundles(repo, ref)) == sorted(keys)
+    assert repo.bucket.objects == before  # a healthy chain means zero object reads and writes
+    assert "All chains healthy." in capsys.readouterr().out
