@@ -64,8 +64,7 @@ def test_compact_dry_run_reports_without_mutating(repo, work_dir, capsys):
 
     out = capsys.readouterr().out
     assert (
-        f"refs/heads/main: would compact 3 bundles ({expected_bytes} bytes) into full {shas[-1][:12]}"
-        in out
+        f"refs/heads/main: would compact 3 bundles ({expected_bytes} bytes) into full {shas[-1][:12]}" in out
     )
     assert "refs/heads/ghost: local repo lacks tip" in out
     assert repo.bucket.objects == before  # nothing uploaded, nothing deleted
