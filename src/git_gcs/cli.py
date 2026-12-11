@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import uuid
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from google.auth.exceptions import GoogleAuthError
@@ -12,6 +13,57 @@ from google.auth.exceptions import GoogleAuthError
 from git_gcs import gcs
 from git_gcs.infra import init_logging
 from git_gcs.remote import git, has_object
+
+
+@dataclass(frozen=True)
+class ChainHealth:
+    """Listing-only health verdict for one ref's bundle graph (spec §7)."""
+
+    state: str  # healthy | redundant | fork | gap | garbage
+    winner: gcs.Bundle | None  # what clients see: the head (pick_newest tie-break)
+    chain: list[gcs.Bundle] = field(default_factory=list)  # the winner's chain, oldest first
+    extra: list[gcs.Bundle] = field(default_factory=list)  # bundles --repair deletes
+
+
+def chain_health(bundles: list[gcs.Bundle], deep_bad: dict[str, str] | None = None) -> ChainHealth:
+    """Classify one ref's bundles per spec §7: fork > gap > garbage > redundant-full > healthy.
+
+    deep_bad maps keys to header-vs-key mismatch reasons (--deep); flagged bundles are garbage and
+    are taken out of the graph before classifying, so links they covered become the live chain.
+    """
+    deep_bad = deep_bad or {}
+    bad = [b for b in bundles if b.key in deep_bad]
+    effective = [b for b in bundles if b.key not in deep_bad]
+    winner = gcs.pick_head(effective)
+    if winner is None:  # every bundle flagged (or a base/tip cycle): nothing valid remains
+        return ChainHealth(state="garbage", winner=None)
+    chain = gcs.bundle_chain(effective, winner.sha)
+    heads = {b.sha for b in gcs.head_bundles(effective)}
+    garbage = gcs.chain_garbage(effective)
+    if len(heads) > 1:
+        return ChainHealth("fork", winner, chain, _off_chain(effective, chain))
+    if chain[0].kind == "delta":  # the walk stopped at a missing base: fetching fails mid-walk
+        return ChainHealth("gap", winner, chain, _off_chain(effective, chain))
+    if not deep_bad and not garbage:
+        return ChainHealth("healthy", winner, chain)
+    if not deep_bad and _covered_links(effective, winner.sha, garbage):
+        return ChainHealth("redundant", winner, chain, garbage)
+    return ChainHealth("garbage", winner, chain, [*_off_chain(effective, chain), *bad])
+
+
+def _off_chain(bundles: list[gcs.Bundle], chain: list[gcs.Bundle]) -> list[gcs.Bundle]:
+    """Bundles on no head's chain: garbage, loser chains, broken sub-chains."""
+    keep = {b.key for b in chain}
+    return [b for b in bundles if b.key not in keep]
+
+
+def _covered_links(bundles: list[gcs.Bundle], head_sha: str, garbage: list[gcs.Bundle]) -> bool:
+    """Whether every garbage bundle is an old-chain link a full of the head supersedes (the
+    mid-compaction leftover shape): tips covered by the head, broken deltas are not links."""
+    tips = {b.sha for b in bundles}
+    covered = _covered_shas(bundles, head_sha)
+    links = all(b.sha in covered and (b.kind == "full" or b.base in tips) for b in garbage)
+    return links and any(b.kind == "full" and b.sha == head_sha for b in bundles)
 
 
 def check_head(repo: gcs.Repo, refs: dict[str, str]) -> None:

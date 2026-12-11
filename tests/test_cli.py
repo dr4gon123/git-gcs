@@ -6,6 +6,8 @@ from conftest import commit, run_git
 
 from git_gcs import cli, gcs
 
+ORPHAN = "0" * 40  # 40-hex but never planted: no bundle provides it
+
 
 def _stale_lock(repo):
     lock = gcs.acquire_lock(repo, "refs/heads/main", ttl=60)
@@ -17,6 +19,20 @@ def _bundle(work_dir, name, *revs):
     path = work_dir / name
     run_git(work_dir, "bundle", "create", str(path), *revs)
     return path
+
+
+def _plant(repo, ref, tip, base=None):
+    """Plant a bundle key: a full for tip, or a delta link base->tip when base is given."""
+    name = f"{tip}.bundle" if base is None else f"{base}-{tip}.bundle"
+    key = repo.key(ref, name)
+    repo.bucket.blob(key).upload_from_string("")
+    return key
+
+
+def _age(repo, key, seconds):
+    obj = repo.bucket.objects[key]
+    obj.time_created -= timedelta(seconds=seconds)
+    obj.updated -= timedelta(seconds=seconds)
 
 
 def _upload_chain(repo, ref, work_dir, names):
@@ -31,6 +47,90 @@ def _upload_chain(repo, ref, work_dir, names):
     for filename, path in files.items():
         repo.bucket.blob(repo.key(ref, filename)).upload_from_filename(str(path))
     return shas, files
+
+
+def _health(repo, ref="refs/heads/main"):
+    return cli.chain_health(gcs.list_ref_bundles(repo, ref))
+
+
+def test_chain_health_healthy(repo):
+    _plant(repo, "refs/heads/main", "a" * 40)
+    _plant(repo, "refs/heads/main", "b" * 40, base="a" * 40)
+    _plant(repo, "refs/heads/main", "c" * 40, base="b" * 40)
+
+    health = _health(repo)
+
+    assert health.state == "healthy"
+    assert health.winner.sha == "c" * 40
+    assert [(b.kind, b.sha) for b in health.chain] == [
+        ("full", "a" * 40),
+        ("delta", "b" * 40),
+        ("delta", "c" * 40),
+    ]
+    assert health.extra == []
+
+
+def test_chain_health_redundant_full(repo):
+    # mid-compaction leftover: a full of the head plus the links it supersedes
+    a, b = _plant(repo, "refs/heads/main", "a" * 40), _plant(repo, "refs/heads/main", "b" * 40, base="a" * 40)
+    _plant(repo, "refs/heads/main", "b" * 40)
+
+    health = _health(repo)
+
+    assert health.state == "redundant"
+    assert health.winner.sha == "b" * 40
+    assert [b.key for b in health.extra] == sorted([a, b])
+
+
+def test_chain_health_fork(repo):
+    _plant(repo, "refs/heads/main", "a" * 40)
+    _plant(repo, "refs/heads/main", "b" * 40, base="a" * 40)
+    _age(repo, repo.key("refs/heads/main", f"{'a' * 40}-{'b' * 40}.bundle"), 30)
+    _plant(repo, "refs/heads/main", "d" * 40)  # a freshly reset full: the newest head
+
+    health = _health(repo)
+
+    assert health.state == "fork"
+    assert health.winner.sha == "d" * 40  # clients see pick_newest's winner
+    assert sorted(b.sha for b in health.extra) == ["a" * 40, "b" * 40]  # the loser chain
+
+
+def test_chain_health_gap(repo):
+    c, d = (
+        _plant(repo, "refs/heads/main", "c" * 40, base=ORPHAN),
+        _plant(repo, "refs/heads/main", "d" * 40, base="c" * 40),
+    )
+
+    health = _health(repo)
+
+    assert health.state == "gap"  # clients see d, but fetching fails mid-walk
+    assert health.winner.sha == "d" * 40
+    assert [b.key for b in health.chain] == sorted([c, d])  # the broken chain itself
+    assert health.extra == []  # nothing to delete: the head's broken chain is kept
+
+
+def test_chain_health_garbage(repo):
+    _plant(repo, "refs/heads/main", "a" * 40)
+    _plant(repo, "refs/heads/main", "b" * 40, base="a" * 40)
+    _plant(repo, "refs/heads/main", "c" * 40, base="b" * 40)
+    orphan = _plant(repo, "refs/heads/main", "c" * 40, base=ORPHAN)  # a crashed side upload
+
+    health = _health(repo)
+
+    assert health.state == "garbage"
+    assert health.winner.sha == "c" * 40
+    assert [b.key for b in health.extra] == [orphan]
+
+
+def test_chain_health_deep_mismatch_is_garbage(repo):
+    _plant(repo, "refs/heads/main", "a" * 40)
+    key = _plant(repo, "refs/heads/main", "b" * 40, base="a" * 40)
+
+    health = cli.chain_health(gcs.list_ref_bundles(repo, "refs/heads/main"), {key: "prerequisite mismatch"})
+
+    assert health.state == "garbage"
+    assert [b.key for b in health.extra] == [key]  # flagged bundles are what --repair deletes
+    assert health.winner.sha == "a" * 40  # the flagged bundle is out of the graph
 
 
 def test_compact_collapses_all_refs_and_keeps_heads(repo, work_dir, capsys):
