@@ -3,7 +3,7 @@
 from datetime import timedelta
 
 import pytest
-from conftest import commit, run_git
+from conftest import age_object, commit, make_bundle, plant, run_git, upload_chain
 
 from git_gcs import cli, gcs
 
@@ -16,48 +16,14 @@ def _stale_lock(repo):
     return lock
 
 
-def _bundle(work_dir, name, *revs):
-    path = work_dir / name
-    run_git(work_dir, "bundle", "create", str(path), *revs)
-    return path
-
-
-def _plant(repo, ref, tip, base=None):
-    """Plant a bundle key: a full for tip, or a delta link base->tip when base is given."""
-    name = f"{tip}.bundle" if base is None else f"{base}-{tip}.bundle"
-    key = repo.key(ref, name)
-    repo.bucket.blob(key).upload_from_string("")
-    return key
-
-
-def _age(repo, key, seconds):
-    obj = repo.bucket.objects[key]
-    obj.time_created -= timedelta(seconds=seconds)
-    obj.updated -= timedelta(seconds=seconds)
-
-
-def _upload_chain(repo, ref, work_dir, names):
-    """Commit names in order on main and upload the resulting chain (full + deltas) to ref."""
-    shas, files = [], {}
-    for i, name in enumerate(names):
-        shas.append(commit(work_dir, name))
-        prefix = "" if i == 0 else f"{shas[i - 1]}-"
-        files[f"{prefix}{shas[-1]}.bundle"] = _bundle(
-            work_dir, f"chain-{i}.bundle", "main" if i == 0 else f"{shas[i - 1]}..main"
-        )
-    for filename, path in files.items():
-        repo.bucket.blob(repo.key(ref, filename)).upload_from_filename(str(path))
-    return shas, files
-
-
 def _health(repo, ref="refs/heads/main"):
     return cli.chain_health(gcs.list_ref_bundles(repo, ref))
 
 
 def test_chain_health_healthy(repo):
-    _plant(repo, "refs/heads/main", "a" * 40)
-    _plant(repo, "refs/heads/main", "b" * 40, base="a" * 40)
-    _plant(repo, "refs/heads/main", "c" * 40, base="b" * 40)
+    plant(repo, "refs/heads/main", "a" * 40)
+    plant(repo, "refs/heads/main", "b" * 40, base="a" * 40)
+    plant(repo, "refs/heads/main", "c" * 40, base="b" * 40)
 
     health = _health(repo)
 
@@ -73,8 +39,8 @@ def test_chain_health_healthy(repo):
 
 def test_chain_health_redundant_full(repo):
     # mid-compaction leftover: a full of the head plus the links it supersedes
-    a, b = _plant(repo, "refs/heads/main", "a" * 40), _plant(repo, "refs/heads/main", "b" * 40, base="a" * 40)
-    _plant(repo, "refs/heads/main", "b" * 40)
+    a, b = plant(repo, "refs/heads/main", "a" * 40), plant(repo, "refs/heads/main", "b" * 40, base="a" * 40)
+    plant(repo, "refs/heads/main", "b" * 40)
 
     health = _health(repo)
 
@@ -84,10 +50,10 @@ def test_chain_health_redundant_full(repo):
 
 
 def test_chain_health_fork(repo):
-    _plant(repo, "refs/heads/main", "a" * 40)
-    _plant(repo, "refs/heads/main", "b" * 40, base="a" * 40)
-    _age(repo, repo.key("refs/heads/main", f"{'a' * 40}-{'b' * 40}.bundle"), 30)
-    _plant(repo, "refs/heads/main", "d" * 40)  # a freshly reset full: the newest head
+    plant(repo, "refs/heads/main", "a" * 40)
+    plant(repo, "refs/heads/main", "b" * 40, base="a" * 40)
+    age_object(repo, repo.key("refs/heads/main", f"{'a' * 40}-{'b' * 40}.bundle"), 30)
+    plant(repo, "refs/heads/main", "d" * 40)  # a freshly reset full: the newest head
 
     health = _health(repo)
 
@@ -98,8 +64,8 @@ def test_chain_health_fork(repo):
 
 def test_chain_health_gap(repo):
     c, d = (
-        _plant(repo, "refs/heads/main", "c" * 40, base=ORPHAN),
-        _plant(repo, "refs/heads/main", "d" * 40, base="c" * 40),
+        plant(repo, "refs/heads/main", "c" * 40, base=ORPHAN),
+        plant(repo, "refs/heads/main", "d" * 40, base="c" * 40),
     )
 
     health = _health(repo)
@@ -111,10 +77,10 @@ def test_chain_health_gap(repo):
 
 
 def test_chain_health_garbage(repo):
-    _plant(repo, "refs/heads/main", "a" * 40)
-    _plant(repo, "refs/heads/main", "b" * 40, base="a" * 40)
-    _plant(repo, "refs/heads/main", "c" * 40, base="b" * 40)
-    orphan = _plant(repo, "refs/heads/main", "c" * 40, base=ORPHAN)  # a crashed side upload
+    plant(repo, "refs/heads/main", "a" * 40)
+    plant(repo, "refs/heads/main", "b" * 40, base="a" * 40)
+    plant(repo, "refs/heads/main", "c" * 40, base="b" * 40)
+    orphan = plant(repo, "refs/heads/main", "c" * 40, base=ORPHAN)  # a crashed side upload
 
     health = _health(repo)
 
@@ -124,8 +90,8 @@ def test_chain_health_garbage(repo):
 
 
 def test_chain_health_deep_mismatch_is_garbage(repo):
-    _plant(repo, "refs/heads/main", "a" * 40)
-    key = _plant(repo, "refs/heads/main", "b" * 40, base="a" * 40)
+    plant(repo, "refs/heads/main", "a" * 40)
+    key = plant(repo, "refs/heads/main", "b" * 40, base="a" * 40)
 
     health = cli.chain_health(gcs.list_ref_bundles(repo, "refs/heads/main"), {key: "prerequisite mismatch"})
 
@@ -135,7 +101,7 @@ def test_chain_health_deep_mismatch_is_garbage(repo):
 
 
 def test_compact_collapses_all_refs_and_keeps_heads(repo, work_dir, capsys):
-    shas, files = _upload_chain(repo, "refs/heads/main", work_dir, ["a", "b", "c"])
+    shas, files = upload_chain(repo, "refs/heads/main", work_dir, ["a", "b", "c"])
     for filename, path in files.items():
         repo.bucket.blob(repo.key("refs/heads/other", filename)).upload_from_filename(str(path))
     heads = {"refs/heads/main": shas[-1], "refs/heads/other": shas[-1]}
@@ -154,7 +120,7 @@ def test_compact_collapses_all_refs_and_keeps_heads(repo, work_dir, capsys):
 
 
 def test_compact_dry_run_reports_without_mutating(repo, work_dir, capsys):
-    shas, files = _upload_chain(repo, "refs/heads/main", work_dir, ["a", "b", "c"])
+    shas, files = upload_chain(repo, "refs/heads/main", work_dir, ["a", "b", "c"])
     # a chain this clone knows nothing about: dry-run reports the skip with its reason too
     repo.bucket.blob(repo.key("refs/heads/ghost", f"{'e' * 40}.bundle")).upload_from_string("")
     repo.bucket.blob(repo.key("refs/heads/ghost", f"{'e' * 40}-{'f' * 40}.bundle")).upload_from_string("")
@@ -173,9 +139,9 @@ def test_compact_dry_run_reports_without_mutating(repo, work_dir, capsys):
 
 
 def test_compact_finishes_crash_leftovers(repo, work_dir, capsys):
-    shas, _ = _upload_chain(repo, "refs/heads/main", work_dir, ["a", "b", "c"])
+    shas, _ = upload_chain(repo, "refs/heads/main", work_dir, ["a", "b", "c"])
     tip = shas[-1]
-    head_full = _bundle(work_dir, "head.bundle", "main")
+    head_full = make_bundle(work_dir, "head.bundle", "main")
     # a crashed compaction uploaded its full-of-head but died before deleting the old chain
     repo.bucket.blob(repo.key("refs/heads/main", f"{tip}.bundle")).upload_from_filename(str(head_full))
 
@@ -204,7 +170,7 @@ def test_compact_skips_ref_missing_locally(repo, work_dir, capsys):
 
 
 def test_compact_skips_forks(repo, work_dir, capsys):
-    _upload_chain(repo, "refs/heads/main", work_dir, ["a", "b"])
+    upload_chain(repo, "refs/heads/main", work_dir, ["a", "b"])
     repo.bucket.blob(repo.key("refs/heads/main", f"{'e' * 40}.bundle")).upload_from_string("")  # fork head
     before = set(repo.bucket.objects)
 
@@ -216,9 +182,9 @@ def test_compact_skips_forks(repo, work_dir, capsys):
 
 def test_compact_cmd_honors_env_lock_ttl_when_flag_absent(repo, work_dir, monkeypatch, capsys):
     """compact defaults to the same Config.lock_ttl a push uses (spec §5): GIT_REMOTE_GCS_LOCK_TTL."""
-    _upload_chain(repo, "refs/heads/main", work_dir, ["a", "b", "c"])
+    upload_chain(repo, "refs/heads/main", work_dir, ["a", "b", "c"])
     lock = gcs.acquire_lock(repo, "refs/heads/main", ttl=3600)
-    _age(repo, lock.key, 300)  # stale for the 60s default, fresh for the env TTL
+    age_object(repo, lock.key, 300)  # stale for the 60s default, fresh for the env TTL
     monkeypatch.setenv("GIT_REMOTE_GCS_LOCK_TTL", "600")
     monkeypatch.setattr(gcs.Repo, "from_uri", classmethod(lambda cls, uri: repo))
 
@@ -232,9 +198,9 @@ def test_compact_cmd_honors_env_lock_ttl_when_flag_absent(repo, work_dir, monkey
 
 
 def test_compact_cmd_lock_ttl_flag_overrides_env(repo, work_dir, monkeypatch, capsys):
-    _upload_chain(repo, "refs/heads/main", work_dir, ["a", "b", "c"])
+    upload_chain(repo, "refs/heads/main", work_dir, ["a", "b", "c"])
     lock = gcs.acquire_lock(repo, "refs/heads/main", ttl=3600)
-    _age(repo, lock.key, 300)  # stale for the explicit flag, fresh for the env TTL
+    age_object(repo, lock.key, 300)  # stale for the explicit flag, fresh for the env TTL
     monkeypatch.setenv("GIT_REMOTE_GCS_LOCK_TTL", "600")
     monkeypatch.setattr(gcs.Repo, "from_uri", classmethod(lambda cls, uri: repo))
 
@@ -245,10 +211,10 @@ def test_compact_cmd_lock_ttl_flag_overrides_env(repo, work_dir, monkeypatch, ca
 
 
 def test_doctor_report_lines_are_chain_aware(repo, capsys):
-    _plant(repo, "refs/heads/main", "a" * 40)
-    _plant(repo, "refs/heads/main", "b" * 40, base="a" * 40)
-    _plant(repo, "refs/heads/main", "c" * 40, base="b" * 40)
-    _plant(repo, "refs/heads/wip", "e" * 40)
+    plant(repo, "refs/heads/main", "a" * 40)
+    plant(repo, "refs/heads/main", "b" * 40, base="a" * 40)
+    plant(repo, "refs/heads/main", "c" * 40, base="b" * 40)
+    plant(repo, "refs/heads/wip", "e" * 40)
     gcs.protect_ref(repo, "refs/heads/main")
     gcs.set_head(repo, "refs/heads/main")
 
@@ -263,10 +229,10 @@ def test_doctor_report_lines_are_chain_aware(repo, capsys):
 
 
 def test_doctor_report_line_names_fork_winner(repo, capsys):
-    _plant(repo, "refs/heads/main", "a" * 40)
-    _plant(repo, "refs/heads/main", "b" * 40, base="a" * 40)
-    _age(repo, repo.key("refs/heads/main", f"{'a' * 40}-{'b' * 40}.bundle"), 30)
-    _plant(repo, "refs/heads/main", "d" * 40)  # the newest head: what clients see
+    plant(repo, "refs/heads/main", "a" * 40)
+    plant(repo, "refs/heads/main", "b" * 40, base="a" * 40)
+    age_object(repo, repo.key("refs/heads/main", f"{'a' * 40}-{'b' * 40}.bundle"), 30)
+    plant(repo, "refs/heads/main", "d" * 40)  # the newest head: what clients see
 
     cli.doctor(repo, repair=False, lock_ttl=60, clear_locks=False, deep=False)
 
@@ -300,10 +266,10 @@ def test_doctor_clears_stale_locks(repo):
 
 def test_repair_fork_keeps_pick_newest_winner_and_deletes_loser_chain(repo, capsys):
     ref = "refs/heads/main"
-    _plant(repo, ref, "a" * 40)
-    _plant(repo, ref, "b" * 40, base="a" * 40)
-    _age(repo, repo.key(ref, f"{'a' * 40}-{'b' * 40}.bundle"), 30)
-    d = _plant(repo, ref, "d" * 40)  # newest head: the winner clients already see
+    plant(repo, ref, "a" * 40)
+    plant(repo, ref, "b" * 40, base="a" * 40)
+    age_object(repo, repo.key(ref, f"{'a' * 40}-{'b' * 40}.bundle"), 30)
+    d = plant(repo, ref, "d" * 40)  # newest head: the winner clients already see
 
     cli.check_chains(repo, gcs.list_all_bundles(repo), repair=True, lock_ttl=60, deep=False)
 
@@ -314,10 +280,10 @@ def test_repair_fork_keeps_pick_newest_winner_and_deletes_loser_chain(repo, caps
 
 def test_repair_deletes_covered_links_and_keeps_live_chain(repo, capsys):
     ref = "refs/heads/main"
-    _plant(repo, ref, "a" * 40)
-    ab = _plant(repo, ref, "b" * 40, base="a" * 40)
-    _plant(repo, ref, "b" * 40)  # a full of b: covers link a->b, but c extends the chain past it
-    c = _plant(repo, ref, "c" * 40, base="b" * 40)  # uncovered link: the live chain, stays
+    plant(repo, ref, "a" * 40)
+    ab = plant(repo, ref, "b" * 40, base="a" * 40)
+    plant(repo, ref, "b" * 40)  # a full of b: covers link a->b, but c extends the chain past it
+    c = plant(repo, ref, "c" * 40, base="b" * 40)  # uncovered link: the live chain, stays
 
     cli.check_chains(repo, gcs.list_all_bundles(repo), repair=True, lock_ttl=60, deep=False)
 
@@ -329,10 +295,10 @@ def test_repair_deletes_covered_links_and_keeps_live_chain(repo, capsys):
 
 def test_repair_redundant_finishes_compaction(repo, capsys):
     ref = "refs/heads/main"
-    _plant(repo, ref, "a" * 40)
-    _plant(repo, ref, "b" * 40, base="a" * 40)
-    _plant(repo, ref, "c" * 40, base="b" * 40)
-    _plant(repo, ref, "c" * 40)  # crashed compaction: full of the head, links not yet deleted
+    plant(repo, ref, "a" * 40)
+    plant(repo, ref, "b" * 40, base="a" * 40)
+    plant(repo, ref, "c" * 40, base="b" * 40)
+    plant(repo, ref, "c" * 40)  # crashed compaction: full of the head, links not yet deleted
 
     cli.check_chains(repo, gcs.list_all_bundles(repo), repair=True, lock_ttl=60, deep=False)
 
@@ -343,9 +309,9 @@ def test_repair_redundant_finishes_compaction(repo, capsys):
 
 def test_repair_garbage_deletes_orphans(repo, capsys):
     ref = "refs/heads/main"
-    _plant(repo, ref, "a" * 40)
-    _plant(repo, ref, "b" * 40, base="a" * 40)
-    orphan = _plant(repo, ref, "b" * 40, base=ORPHAN)  # invisible to clients
+    plant(repo, ref, "a" * 40)
+    plant(repo, ref, "b" * 40, base="a" * 40)
+    orphan = plant(repo, ref, "b" * 40, base=ORPHAN)  # invisible to clients
 
     cli.check_chains(repo, gcs.list_all_bundles(repo), repair=True, lock_ttl=60, deep=False)
 
@@ -355,9 +321,9 @@ def test_repair_garbage_deletes_orphans(repo, capsys):
 
 def test_repair_gap_reports_unreachable_head_and_self_heal(repo, capsys):
     ref = "refs/heads/main"
-    c = _plant(repo, ref, "c" * 40, base=ORPHAN)  # base nothing provides: fetch fails mid-walk
-    junk = _plant(repo, ref, "c" * 40, base="b" * 40)  # a broken sub-chain on no head's chain
-    d = _plant(repo, ref, "d" * 40, base="c" * 40)  # the head, planted last: pick_newest's winner
+    c = plant(repo, ref, "c" * 40, base=ORPHAN)  # base nothing provides: fetch fails mid-walk
+    junk = plant(repo, ref, "c" * 40, base="b" * 40)  # a broken sub-chain on no head's chain
+    d = plant(repo, ref, "d" * 40, base="c" * 40)  # the head, planted last: pick_newest's winner
 
     cli.check_chains(repo, gcs.list_all_bundles(repo), repair=True, lock_ttl=60, deep=False)
 
@@ -371,9 +337,9 @@ def test_repair_gap_reports_unreachable_head_and_self_heal(repo, capsys):
 
 def test_repair_skipped_on_lock_error(repo, capsys):
     ref = "refs/heads/main"
-    _plant(repo, ref, "a" * 40)
-    _plant(repo, ref, "b" * 40, base="a" * 40)
-    orphan = _plant(repo, ref, "b" * 40, base=ORPHAN)
+    plant(repo, ref, "a" * 40)
+    plant(repo, ref, "b" * 40, base="a" * 40)
+    orphan = plant(repo, ref, "b" * 40, base=ORPHAN)
     gcs.acquire_lock(repo, ref, ttl=60)  # a fresh foreign lock blocks the repair
 
     cli.check_chains(repo, gcs.list_all_bundles(repo), repair=True, lock_ttl=60, deep=False)
@@ -384,7 +350,7 @@ def test_repair_skipped_on_lock_error(repo, capsys):
 
 def test_repair_healthy_ref_is_untouched(repo, capsys):
     ref = "refs/heads/main"
-    keys = [_plant(repo, ref, "a" * 40), _plant(repo, ref, "b" * 40, base="a" * 40)]
+    keys = [plant(repo, ref, "a" * 40), plant(repo, ref, "b" * 40, base="a" * 40)]
     before = dict(repo.bucket.objects)
 
     cli.check_chains(repo, gcs.list_all_bundles(repo), repair=True, lock_ttl=60, deep=False)
@@ -396,7 +362,7 @@ def test_repair_healthy_ref_is_untouched(repo, capsys):
 
 def test_deep_clean_real_bundles_pass(repo, work_dir, capsys):
     ref = "refs/heads/main"
-    shas, _ = _upload_chain(repo, ref, work_dir, ["a", "b"])
+    shas, _ = upload_chain(repo, ref, work_dir, ["a", "b"])
 
     cli.doctor(repo, repair=False, lock_ttl=60, clear_locks=False, deep=True)
 
@@ -407,10 +373,10 @@ def test_deep_clean_real_bundles_pass(repo, work_dir, capsys):
 
 def test_deep_flags_delta_whose_header_base_differs_from_key(repo, work_dir, capsys):
     ref = "refs/heads/main"
-    shas, _files = _upload_chain(repo, ref, work_dir, ["a", "b", "c"])
+    shas, _files = upload_chain(repo, ref, work_dir, ["a", "b", "c"])
     # a delta a..c (header prerequisite a, tip c) planted under b-c's key: listing looks healthy,
     # only the header cross-check sees the lie
-    wrong = _bundle(work_dir, "wrong-base.bundle", f"{shas[0]}..main")
+    wrong = make_bundle(work_dir, "wrong-base.bundle", f"{shas[0]}..main")
     key = repo.key(ref, f"{shas[1]}-{shas[2]}.bundle")
     repo.bucket.blob(key).upload_from_filename(str(wrong))
 
@@ -427,9 +393,9 @@ def test_deep_flags_delta_whose_header_base_differs_from_key(repo, work_dir, cap
 
 def test_deep_flags_full_whose_ref_sha_differs_from_key_tip(repo, work_dir, capsys):
     ref = "refs/heads/main"
-    shas, _ = _upload_chain(repo, ref, work_dir, ["a"])
+    shas, _ = upload_chain(repo, ref, work_dir, ["a"])
     commit(work_dir, "other")  # main moves; its full names the new tip
-    other_full = _bundle(work_dir, "other.bundle", "main")  # header names the new tip, key says shas[0]
+    other_full = make_bundle(work_dir, "other.bundle", "main")  # header names the new tip, key says shas[0]
     key = repo.key(ref, f"{shas[0]}.bundle")
     repo.bucket.blob(key).upload_from_filename(str(other_full))
 
@@ -442,7 +408,7 @@ def test_deep_flags_full_whose_ref_sha_differs_from_key_tip(repo, work_dir, caps
 
 
 def test_deep_never_compares_the_ref_name(repo, work_dir, capsys):
-    _, files = _upload_chain(repo, "refs/heads/main", work_dir, ["a"])  # header says refs/heads/main
+    _, files = upload_chain(repo, "refs/heads/main", work_dir, ["a"])  # header says refs/heads/main
     # the same bundle content under another ref: a cosmetic name difference must not be flagged
     key = repo.key("refs/heads/feature", next(iter(files)))
     repo.bucket.blob(key).upload_from_filename(str(next(iter(files.values()))))
@@ -461,9 +427,9 @@ def test_doctor_flags_are_repair_and_deep(repo):
 
 def test_delete_branch_removes_whole_chain(repo):
     ref = "refs/heads/x"
-    _plant(repo, ref, "a" * 40)
-    _plant(repo, ref, "b" * 40, base="a" * 40)
-    _plant(repo, ref, "c" * 40, base="b" * 40)
+    plant(repo, ref, "a" * 40)
+    plant(repo, ref, "b" * 40, base="a" * 40)
+    plant(repo, ref, "c" * 40, base="b" * 40)
     gcs.set_head(repo, ref)
 
     cli.delete_branch(repo, ref, lock_ttl=60)
@@ -474,7 +440,7 @@ def test_delete_branch_removes_whole_chain(repo):
 
 def test_delete_branch_refuses_protected(repo):
     ref = "refs/heads/main"
-    key = _plant(repo, ref, "a" * 40)
+    key = plant(repo, ref, "a" * 40)
     gcs.protect_ref(repo, ref)
 
     with pytest.raises(SystemExit):

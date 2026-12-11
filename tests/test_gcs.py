@@ -1,8 +1,7 @@
 # pyright: basic
 
-from datetime import timedelta
-
 import pytest
+from conftest import age_object, plant
 
 from git_gcs import gcs
 
@@ -11,20 +10,6 @@ SHA_B = "b" * 40
 SHA_C = "c" * 40
 SHA_D = "d" * 40
 SHA_ORPHAN = "0" * 40  # 40-hex but never planted: no bundle provides it
-
-
-def _age_object(repo, key, seconds):
-    obj = repo.bucket.objects[key]
-    obj.time_created -= timedelta(seconds=seconds)
-    obj.updated -= timedelta(seconds=seconds)
-
-
-def _plant(repo, ref, tip, base=None):
-    """Plant a bundle key: a full for tip, or a delta link base->tip when base is given."""
-    name = f"{tip}.bundle" if base is None else f"{base}-{tip}.bundle"
-    key = repo.key(ref, name)
-    repo.bucket.blob(key).upload_from_string("")
-    return key
 
 
 def test_parse_uri():
@@ -53,8 +38,8 @@ def test_is_valid_ref():
 
 def test_parse_bundle_key_shapes(repo):
     ref = "refs/heads/main"
-    full_key = _plant(repo, ref, SHA_A)
-    delta_key = _plant(repo, ref, SHA_B, base=SHA_A)
+    full_key = plant(repo, ref, SHA_A)
+    delta_key = plant(repo, ref, SHA_B, base=SHA_A)
 
     bundles = {b.key: b for b in gcs.list_ref_bundles(repo, ref)}
 
@@ -85,52 +70,52 @@ def test_non_bundle_keys_are_excluded(repo):
 
 
 def test_list_refs_single_full_is_head(repo):
-    _plant(repo, "refs/heads/main", SHA_A)
+    plant(repo, "refs/heads/main", SHA_A)
 
     assert gcs.list_refs(repo) == {"refs/heads/main": SHA_A}
 
 
 def test_list_refs_head_is_chain_tip_not_newest(repo):
     ref = "refs/heads/main"
-    _plant(repo, ref, SHA_C, base=SHA_B)  # uploaded first: the oldest object on the ref
-    _plant(repo, ref, SHA_A)
-    _plant(repo, ref, SHA_B, base=SHA_A)  # the newest object
+    plant(repo, ref, SHA_C, base=SHA_B)  # uploaded first: the oldest object on the ref
+    plant(repo, ref, SHA_A)
+    plant(repo, ref, SHA_B, base=SHA_A)  # the newest object
 
     assert gcs.list_refs(repo) == {ref: SHA_C}
 
 
 def test_list_refs_fork_tie_break_picks_newest(repo):
     ref = "refs/heads/main"
-    _plant(repo, ref, SHA_A)
-    _plant(repo, ref, SHA_B, base=SHA_A)  # head SHA_B: an old chain, e.g. after a crash mid-delete
-    _plant(repo, ref, SHA_D)  # head SHA_D: a freshly reset full, the newest object
+    plant(repo, ref, SHA_A)
+    plant(repo, ref, SHA_B, base=SHA_A)  # head SHA_B: an old chain, e.g. after a crash mid-delete
+    plant(repo, ref, SHA_D)  # head SHA_D: a freshly reset full, the newest object
 
     assert gcs.list_refs(repo) == {ref: SHA_D}
 
 
 def test_list_refs_fork_tie_break_is_by_updated_not_tip(repo):
     ref = "refs/heads/main"
-    _plant(repo, ref, SHA_D)  # head SHA_D, but the oldest object
-    _plant(repo, ref, SHA_A)
-    _plant(repo, ref, SHA_B, base=SHA_A)  # head SHA_B, landed last
+    plant(repo, ref, SHA_D)  # head SHA_D, but the oldest object
+    plant(repo, ref, SHA_A)
+    plant(repo, ref, SHA_B, base=SHA_A)  # head SHA_B, landed last
 
     assert gcs.list_refs(repo) == {ref: SHA_B}
 
 
 def test_list_refs_full_of_head_is_not_a_fork(repo):
     ref = "refs/heads/main"
-    _plant(repo, ref, SHA_A)
-    _plant(repo, ref, SHA_B, base=SHA_A)
-    _plant(repo, ref, SHA_B)  # mid-compaction: a full of the head, its links not yet deleted
+    plant(repo, ref, SHA_A)
+    plant(repo, ref, SHA_B, base=SHA_A)
+    plant(repo, ref, SHA_B)  # mid-compaction: a full of the head, its links not yet deleted
 
     assert gcs.list_refs(repo) == {ref: SHA_B}
 
 
 def test_bundle_chain_walks_from_root_full_to_tip(repo):
     ref = "refs/heads/main"
-    _plant(repo, ref, SHA_C, base=SHA_B)
-    _plant(repo, ref, SHA_A)
-    _plant(repo, ref, SHA_B, base=SHA_A)
+    plant(repo, ref, SHA_C, base=SHA_B)
+    plant(repo, ref, SHA_A)
+    plant(repo, ref, SHA_B, base=SHA_A)
     bundles = gcs.list_ref_bundles(repo, ref)
 
     chain = gcs.bundle_chain(bundles, SHA_C)
@@ -140,9 +125,9 @@ def test_bundle_chain_walks_from_root_full_to_tip(repo):
 
 def test_bundle_chain_prefers_full_of_tip(repo):
     ref = "refs/heads/main"
-    _plant(repo, ref, SHA_A)
-    _plant(repo, ref, SHA_B, base=SHA_A)
-    _plant(repo, ref, SHA_B)
+    plant(repo, ref, SHA_A)
+    plant(repo, ref, SHA_B, base=SHA_A)
+    plant(repo, ref, SHA_B)
     bundles = gcs.list_ref_bundles(repo, ref)
 
     chain = gcs.bundle_chain(bundles, SHA_B)
@@ -152,8 +137,8 @@ def test_bundle_chain_prefers_full_of_tip(repo):
 
 def test_bundle_chain_stops_at_gap(repo):
     ref = "refs/heads/main"
-    _plant(repo, ref, SHA_C, base=SHA_ORPHAN)  # base nothing provides
-    _plant(repo, ref, SHA_D, base=SHA_C)
+    plant(repo, ref, SHA_C, base=SHA_ORPHAN)  # base nothing provides
+    plant(repo, ref, SHA_D, base=SHA_C)
     bundles = gcs.list_ref_bundles(repo, ref)
 
     chain = gcs.bundle_chain(bundles, SHA_D)
@@ -167,8 +152,8 @@ def test_bundle_chain_of_missing_tip_is_empty(repo):
 
 def test_chain_gaps_empty_for_healthy_chain(repo):
     ref = "refs/heads/main"
-    _plant(repo, ref, SHA_A)
-    _plant(repo, ref, SHA_B, base=SHA_A)
+    plant(repo, ref, SHA_A)
+    plant(repo, ref, SHA_B, base=SHA_A)
     bundles = gcs.list_ref_bundles(repo, ref)
 
     assert gcs.chain_gaps(bundles) == []
@@ -176,8 +161,8 @@ def test_chain_gaps_empty_for_healthy_chain(repo):
 
 def test_chain_gaps_flags_deltas_with_unprovided_base(repo):
     ref = "refs/heads/main"
-    _plant(repo, ref, SHA_C, base=SHA_ORPHAN)
-    _plant(repo, ref, SHA_D, base=SHA_C)
+    plant(repo, ref, SHA_C, base=SHA_ORPHAN)
+    plant(repo, ref, SHA_D, base=SHA_C)
     bundles = gcs.list_ref_bundles(repo, ref)
 
     gaps = gcs.chain_gaps(bundles)
@@ -187,9 +172,9 @@ def test_chain_gaps_flags_deltas_with_unprovided_base(repo):
 
 def test_chain_garbage_empty_for_healthy_chain(repo):
     ref = "refs/heads/main"
-    _plant(repo, ref, SHA_A)
-    _plant(repo, ref, SHA_B, base=SHA_A)
-    _plant(repo, ref, SHA_C, base=SHA_B)
+    plant(repo, ref, SHA_A)
+    plant(repo, ref, SHA_B, base=SHA_A)
+    plant(repo, ref, SHA_C, base=SHA_B)
     bundles = gcs.list_ref_bundles(repo, ref)
 
     assert gcs.chain_garbage(bundles) == []
@@ -197,9 +182,9 @@ def test_chain_garbage_empty_for_healthy_chain(repo):
 
 def test_chain_garbage_flags_links_superseded_by_full_of_head(repo):
     ref = "refs/heads/main"
-    _plant(repo, ref, SHA_A)
-    _plant(repo, ref, SHA_B, base=SHA_A)
-    _plant(repo, ref, SHA_B)
+    plant(repo, ref, SHA_A)
+    plant(repo, ref, SHA_B, base=SHA_A)
+    plant(repo, ref, SHA_B)
     bundles = gcs.list_ref_bundles(repo, ref)
 
     garbage = {b.key for b in gcs.chain_garbage(bundles)}
@@ -210,9 +195,9 @@ def test_chain_garbage_flags_links_superseded_by_full_of_head(repo):
 def test_chain_garbage_flags_delta_on_no_heads_chain(repo):
     # two deltas end at the same tip; the one whose base nothing provides reconstructs no head
     ref = "refs/heads/main"
-    _plant(repo, ref, SHA_A)
-    _plant(repo, ref, SHA_B, base=SHA_A)
-    _plant(repo, ref, SHA_B, base=SHA_ORPHAN)
+    plant(repo, ref, SHA_A)
+    plant(repo, ref, SHA_B, base=SHA_A)
+    plant(repo, ref, SHA_B, base=SHA_ORPHAN)
     bundles = gcs.list_ref_bundles(repo, ref)
 
     garbage = gcs.chain_garbage(bundles)
@@ -223,9 +208,9 @@ def test_chain_garbage_flags_delta_on_no_heads_chain(repo):
 def test_chain_garbage_keeps_fork_loser_chains(repo):
     # a loser chain lies on the loser head's chain: garbage is on NO head's chain, forks are separate
     ref = "refs/heads/main"
-    _plant(repo, ref, SHA_A)
-    _plant(repo, ref, SHA_B, base=SHA_A)
-    _plant(repo, ref, SHA_D)
+    plant(repo, ref, SHA_A)
+    plant(repo, ref, SHA_B, base=SHA_A)
+    plant(repo, ref, SHA_D)
     bundles = gcs.list_ref_bundles(repo, ref)
 
     assert gcs.chain_garbage(bundles) == []
@@ -243,9 +228,9 @@ def test_list_ref_bundles_ignores_nested_ref(repo):
 
 def test_delete_ref_removes_full_and_delta_bundles(repo):
     ref = "refs/heads/main"
-    _plant(repo, ref, SHA_A)
-    _plant(repo, ref, SHA_B, base=SHA_A)
-    _plant(repo, ref, SHA_C, base=SHA_B)
+    plant(repo, ref, SHA_A)
+    plant(repo, ref, SHA_B, base=SHA_A)
+    plant(repo, ref, SHA_C, base=SHA_B)
 
     gcs.delete_ref(repo, ref)
 
@@ -284,7 +269,7 @@ def test_fresh_lock_blocks(repo):
 
 def test_release_keeps_foreign_lock(repo):
     first = gcs.acquire_lock(repo, "refs/heads/main", ttl=60)
-    _age_object(repo, first.key, 120)
+    age_object(repo, first.key, 120)
     second = gcs.acquire_lock(repo, "refs/heads/main", ttl=60)
     assert second is not None
 
