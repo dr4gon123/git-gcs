@@ -12,7 +12,7 @@ from google.api_core import exceptions as gcs_exceptions
 from google.auth.exceptions import GoogleAuthError
 
 from git_gcs import gcs
-from git_gcs.infra import init_logging
+from git_gcs.infra import Config, ConfigLoadError, init_logging
 from git_gcs.remote import git, has_object
 
 
@@ -375,9 +375,15 @@ def compact_repo(repo: gcs.Repo, lock_ttl: int, dry_run: bool = False) -> None:
             print(f"{ref}: skipped, {ex}")
 
 
+def compact_lock_ttl(explicit: int | None) -> int:
+    """compact's effective lock TTL (spec §5): --lock-ttl when passed, else the same Config.lock_ttl
+    a push uses — GIT_REMOTE_GCS_LOCK_TTL is honored via Config.from_env()."""
+    return explicit if explicit is not None else Config.from_env().lock_ttl
+
+
 def compact_cmd(args: argparse.Namespace) -> None:
     repo = gcs.Repo.from_uri(args.uri)
-    compact_repo(repo, lock_ttl=args.lock_ttl, dry_run=args.dry_run)
+    compact_repo(repo, lock_ttl=compact_lock_ttl(args.lock_ttl), dry_run=args.dry_run)
 
 
 def branch_name(value: str) -> str:
@@ -421,7 +427,9 @@ def create_parser() -> argparse.ArgumentParser:
     compact_parser.add_argument(
         "--dry-run", action="store_true", help="Report chains without uploading or deleting"
     )
-    compact_parser.add_argument("--lock-ttl", type=int, default=60, help="Lock TTL in seconds (default: 60)")
+    compact_parser.add_argument(
+        "--lock-ttl", type=int, default=None, help="Lock TTL in seconds (default: GIT_REMOTE_GCS_LOCK_TTL, or 60)"
+    )
     compact_parser.set_defaults(func=compact_cmd)
 
     protect_parser = subparsers.add_parser("protect", help="Protect a branch")
@@ -448,5 +456,5 @@ def main() -> None:
     args = create_parser().parse_args()
     try:
         args.func(args)
-    except (ValueError, gcs.RefLockError, GoogleAuthError) as ex:
+    except (ValueError, ConfigLoadError, gcs.RefLockError, GoogleAuthError) as ex:
         sys.exit(f"Error: {ex}")

@@ -213,6 +213,36 @@ def test_compact_skips_forks(repo, work_dir, capsys):
     assert set(repo.bucket.objects) == before  # fork losers are doctor's business, not compaction's
 
 
+def test_compact_cmd_honors_env_lock_ttl_when_flag_absent(repo, work_dir, monkeypatch, capsys):
+    """compact defaults to the same Config.lock_ttl a push uses (spec §5): GIT_REMOTE_GCS_LOCK_TTL."""
+    _upload_chain(repo, "refs/heads/main", work_dir, ["a", "b", "c"])
+    lock = gcs.acquire_lock(repo, "refs/heads/main", ttl=3600)
+    _age(repo, lock.key, 300)  # stale for the 60s default, fresh for the env TTL
+    monkeypatch.setenv("GIT_REMOTE_GCS_LOCK_TTL", "600")
+    monkeypatch.setattr(gcs.Repo, "from_uri", classmethod(lambda cls, uri: repo))
+
+    args = cli.create_parser().parse_args(["compact", "gcs://bucket/my-repo"])
+    assert args.lock_ttl is None  # the env decides only when the flag is absent
+    cli.compact_cmd(args)
+
+    # the env TTL keeps the 300s lock fresh: compact skips instead of stealing it
+    assert "skipped, failed to acquire ref lock" in capsys.readouterr().out
+    assert "compacted" not in capsys.readouterr().out
+
+
+def test_compact_cmd_lock_ttl_flag_overrides_env(repo, work_dir, monkeypatch, capsys):
+    _upload_chain(repo, "refs/heads/main", work_dir, ["a", "b", "c"])
+    lock = gcs.acquire_lock(repo, "refs/heads/main", ttl=3600)
+    _age(repo, lock.key, 300)  # stale for the explicit flag, fresh for the env TTL
+    monkeypatch.setenv("GIT_REMOTE_GCS_LOCK_TTL", "600")
+    monkeypatch.setattr(gcs.Repo, "from_uri", classmethod(lambda cls, uri: repo))
+
+    args = cli.create_parser().parse_args(["compact", "gcs://bucket/my-repo", "--lock-ttl", "60"])
+    cli.compact_cmd(args)
+
+    assert "compacted 3 bundles into full" in capsys.readouterr().out  # the flag won: lock taken
+
+
 def test_doctor_report_lines_are_chain_aware(repo, capsys):
     _plant(repo, "refs/heads/main", "a" * 40)
     _plant(repo, "refs/heads/main", "b" * 40, base="a" * 40)
