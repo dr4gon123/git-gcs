@@ -95,6 +95,10 @@ class FakeBlob:
     def download_as_text(self):
         return self._current().data.decode()
 
+    @property
+    def size(self) -> int:
+        return len(self._current().data)
+
     def download_to_filename(self, filename):
         Path(filename).write_bytes(self._current().data)
 
