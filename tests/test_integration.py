@@ -9,7 +9,7 @@ import pytest
 from conftest import commit, run_git
 from google.api_core import exceptions as gcs_exceptions
 
-from git_gcs import gcs
+from git_gcs import chain, gcs
 
 pytestmark = pytest.mark.integration
 
@@ -161,12 +161,12 @@ def test_clone_fanout_bounded_by_max_chain(work_dir, uri, repo, tmp_path, monkey
     # fan-out at GIT_REMOTE_GCS_MAX_CHAIN + 1 downloads per ref (spec §5)
     monkeypatch.setenv("GIT_REMOTE_GCS_MAX_CHAIN", "2")
     shas = [commit(work_dir, n) for n in "abcd"]
-    for sha in shas:
+    for _sha in shas:
         run_git(work_dir, "push", "-q", "origin", "main")
 
     bundles = gcs.list_ref_bundles(repo, "refs/heads/main")
-    chain = gcs.bundle_chain(bundles, gcs.list_refs(repo)["refs/heads/main"])
-    assert len(chain) <= 3  # MAX_CHAIN + 1
+    chain_links = chain.bundle_chain(bundles, gcs.list_refs(repo)["refs/heads/main"])
+    assert len(chain_links) <= 3  # MAX_CHAIN + 1
     assert len([b for b in bundles if b.kind == "delta"]) < 2
 
     run_git(tmp_path, "clone", "-q", uri, "clone")

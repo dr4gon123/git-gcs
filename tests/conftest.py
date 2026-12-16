@@ -4,6 +4,7 @@ import itertools
 import os
 import subprocess
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -92,8 +93,16 @@ class FakeBlob:
     def upload_from_filename(self, filename):
         self.upload_from_string(Path(filename).read_bytes())
 
-    def download_as_text(self):
+    def download_as_text(self) -> str:
         return self._current().data.decode()
+
+    def download_as_bytes(self, start: int | None = None, end: int | None = None) -> bytes:
+        data = self._current().data
+        if start is None and end is None:
+            return data
+        lo = start or 0
+        hi = None if end is None else end + 1
+        return data[lo:hi]
 
     @property
     def size(self) -> int:
@@ -124,16 +133,17 @@ class FakeBucket:
     def __init__(self):
         self.objects: dict[str, FakeObject] = {}
 
-    def blob(self, name):
-        return FakeBlob(self, name)
+    def blob(self, blob_name: str) -> FakeBlob:
+        return FakeBlob(self, blob_name)
 
-    def list_blobs(self, prefix=""):
-        return [FakeBlob(self, k, o) for k, o in sorted(self.objects.items()) if k.startswith(prefix)]
+    def list_blobs(self, prefix: str | None = None) -> list[FakeBlob]:
+        pref = prefix or ""
+        return [FakeBlob(self, k, o) for k, o in sorted(self.objects.items()) if k.startswith(pref)]
 
 
 @pytest.fixture
 def repo() -> gcs.Repo:
-    return gcs.Repo(bucket=FakeBucket(), prefix="my-repo")  # pyright: ignore[reportArgumentType]
+    return gcs.Repo(bucket=FakeBucket(), prefix="my-repo")
 
 
 @pytest.fixture
@@ -171,7 +181,7 @@ def bucket() -> storage.Bucket:
 
 
 @pytest.fixture(scope="session")
-def run_prefix(bucket) -> str:
+def run_prefix(bucket) -> Iterator[str]:
     """Per-run UUID prefix isolating this run in the shared bucket, purged on teardown."""
     prefix = uuid.uuid4().hex
     yield prefix

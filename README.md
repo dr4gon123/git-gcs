@@ -268,8 +268,8 @@ Each ref is classified into one of five health states:
 ```bash
 git-gcs doctor gcs://my-git-bucket/my-repo
 git-gcs doctor gcs://my-git-bucket/my-repo --repair                     # repair each ref to one healthy minimal chain
-git-gcs doctor gcs://my-git-bucket/my-repo --deep                       # also cross-check bundle headers against their keys (one download per object)
-git-gcs doctor gcs://my-git-bucket/my-repo --clear-locks --lock-ttl 30  # remove locks older than 30s
+git-gcs doctor gcs://my-git-bucket/my-repo --deep                       # also cross-check bundle headers against their keys (one range-read per object)
+git-gcs doctor gcs://my-git-bucket/my-repo --clear-locks --lock-ttl 30  # remove locks older than 30s (defaults to GIT_REMOTE_GCS_LOCK_TTL or 60)
 ```
 
 `--repair` keeps the fork winner's chain and deletes loser chains, garbage and broken sub-chains.
@@ -392,8 +392,9 @@ run `git-gcs compact gcs://my-git-bucket/my-repo [--dry-run]` from a clone that 
 ### Debugging
 
 ```bash
-# Verbose output
+# Verbose output (logs to stderr)
 GIT_REMOTE_GCS_VERBOSE=1 git push origin main
+git-gcs -v doctor gcs://my-git-bucket/my-repo
 
 # Or use git's verbosity flag
 git push -v origin main
@@ -425,11 +426,12 @@ git push -v origin main
 Requires [uv](https://docs.astral.sh/uv/) and Python >= 3.12.
 
 ```bash
-make sync   # install dependencies
-make fmt    # ruff format + ruff check --fix
-make lint   # ruff check + ruff format --check
-make test   # pytest, integration tests are skipped
-make dist   # lint, test and build sdist + wheel
+make sync       # install dependencies
+make fmt        # ruff format + ruff check --fix
+make lint       # ruff check + ruff format --check
+make typecheck  # basedpyright typecheck
+make test       # pytest, integration tests are skipped
+make dist       # lint, typecheck, test and build sdist + wheel
 ```
 
 Integration tests run real `git push`/`git clone` against
