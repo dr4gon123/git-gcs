@@ -42,3 +42,6 @@ htmlcov/
 
 # written by setuptools_scm
 src/git_gcs/_version.py
+
+# local scratch notes
+.scratch/
