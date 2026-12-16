@@ -8,6 +8,19 @@ class ConfigLoadError(Exception):
     pass
 
 
+def env_verbose() -> bool:
+    return os.getenv("GIT_REMOTE_GCS_VERBOSE", "0") == "1"
+
+
+def resolve_lock_ttl(explicit: int | None) -> int:
+    """Resolve effective lock TTL: positive CLI flag when passed, else GIT_REMOTE_GCS_LOCK_TTL (or 60)."""
+    if explicit is not None:
+        if explicit <= 0:
+            raise ConfigLoadError(f"--lock-ttl must be positive, got {explicit}")
+        return explicit
+    return Config.from_env().lock_ttl
+
+
 @dataclass(frozen=True)
 class Config:
     verbose: bool
@@ -30,9 +43,7 @@ class Config:
             raise ConfigLoadError(f"GIT_REMOTE_GCS_MAX_CHAIN must be an integer, got '{raw_chain}'") from ex
         if max_chain < 0:
             raise ConfigLoadError(f"GIT_REMOTE_GCS_MAX_CHAIN must be zero or positive, got {max_chain}")
-        return cls(
-            verbose=os.getenv("GIT_REMOTE_GCS_VERBOSE", "0") == "1", lock_ttl=lock_ttl, max_chain=max_chain
-        )
+        return cls(verbose=env_verbose(), lock_ttl=lock_ttl, max_chain=max_chain)
 
 
 def init_logging(verbose: bool) -> None:

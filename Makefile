@@ -1,4 +1,4 @@
-.PHONY: help sync test test-integration test-real-gcs test-all fake-gcs lint fmt clean build dist check-dist publish
+.PHONY: help sync test test-integration test-real-gcs test-all fake-gcs lint typecheck fmt clean build dist check-dist publish
 
 # unset venv: prevent uv from complaining about already being in a virtual env
 # (uv has its own .venv folder)
@@ -28,9 +28,12 @@ fake-gcs: ## start an in-memory fake GCS server on port 4443 (brew install fake-
 	# TZ=UTC: fake-gcs-server uses the local offset in timestamps, google-cloud-storage only parses "Z"
 	TZ=UTC fake-gcs-server -scheme http -port 4443 -backend memory -public-host localhost:4443
 
-lint: ## lint the source code
+lint: ## lint and format-check the source code
 	uv run ruff check src/ tests/
 	uv run ruff format --check src/ tests/
+
+typecheck: ## typecheck the source code with basedpyright
+	uv run basedpyright src/ tests/
 
 fmt: ## format the source code with ruff
 	uv run ruff format src/ tests/
@@ -43,7 +46,7 @@ clean: ## delete all pycache, .pyc, .pyo and .egg-info files
 build: clean ## build sdist and wheel into dist/
 	uv build
 
-dist: lint test build ## build and check the distribution with twine
+dist: lint typecheck test build ## build and check the distribution with twine
 	uv run --group build twine check dist/*
 
 check-dist: ## extra packaging checks (manifest, wheel contents, metadata)

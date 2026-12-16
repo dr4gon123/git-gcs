@@ -3,7 +3,7 @@
 import pytest
 from conftest import age_object, plant
 
-from git_gcs import gcs
+from git_gcs import chain, gcs
 
 SHA_A = "a" * 40
 SHA_B = "b" * 40
@@ -15,8 +15,17 @@ SHA_ORPHAN = "0" * 40  # 40-hex but never planted: no bundle provides it
 def test_parse_uri():
     assert gcs.parse_uri("gcs://bucket") == ("bucket", "")
     assert gcs.parse_uri("gcs://bucket/team/repo/") == ("bucket", "team/repo")
-    with pytest.raises(ValueError):
-        gcs.parse_uri("gs://bucket/repo")
+    for bad in [
+        "gs://bucket/repo",
+        "gcs://bucket/repo\nok refs/heads/main",
+        'gcs://bucket/repo"injected',
+        "gcs://bucket/with space",
+        "gcs://bucket/../escape",
+        "gcs://../repo",
+        "gcs://bucket/a//b",
+    ]:
+        with pytest.raises(ValueError):
+            gcs.parse_uri(bad)
 
 
 def test_is_valid_ref():
@@ -118,9 +127,9 @@ def test_bundle_chain_walks_from_root_full_to_tip(repo):
     plant(repo, ref, SHA_B, base=SHA_A)
     bundles = gcs.list_ref_bundles(repo, ref)
 
-    chain = gcs.bundle_chain(bundles, SHA_C)
+    chain_links = chain.bundle_chain(bundles, SHA_C)
 
-    assert [(b.kind, b.sha) for b in chain] == [("full", SHA_A), ("delta", SHA_B), ("delta", SHA_C)]
+    assert [(b.kind, b.sha) for b in chain_links] == [("full", SHA_A), ("delta", SHA_B), ("delta", SHA_C)]
 
 
 def test_bundle_chain_prefers_full_of_tip(repo):
@@ -130,9 +139,9 @@ def test_bundle_chain_prefers_full_of_tip(repo):
     plant(repo, ref, SHA_B)
     bundles = gcs.list_ref_bundles(repo, ref)
 
-    chain = gcs.bundle_chain(bundles, SHA_B)
+    chain_links = chain.bundle_chain(bundles, SHA_B)
 
-    assert [(b.kind, b.sha) for b in chain] == [("full", SHA_B)]
+    assert [(b.kind, b.sha) for b in chain_links] == [("full", SHA_B)]
 
 
 def test_bundle_chain_stops_at_gap(repo):
@@ -141,13 +150,13 @@ def test_bundle_chain_stops_at_gap(repo):
     plant(repo, ref, SHA_D, base=SHA_C)
     bundles = gcs.list_ref_bundles(repo, ref)
 
-    chain = gcs.bundle_chain(bundles, SHA_D)
+    chain_links = chain.bundle_chain(bundles, SHA_D)
 
-    assert [(b.kind, b.sha) for b in chain] == [("delta", SHA_C), ("delta", SHA_D)]
+    assert [(b.kind, b.sha) for b in chain_links] == [("delta", SHA_C), ("delta", SHA_D)]
 
 
 def test_bundle_chain_of_missing_tip_is_empty(repo):
-    assert gcs.bundle_chain(gcs.list_ref_bundles(repo, "refs/heads/main"), SHA_A) == []
+    assert chain.bundle_chain(gcs.list_ref_bundles(repo, "refs/heads/main"), SHA_A) == []
 
 
 def test_chain_gaps_empty_for_healthy_chain(repo):
@@ -156,7 +165,7 @@ def test_chain_gaps_empty_for_healthy_chain(repo):
     plant(repo, ref, SHA_B, base=SHA_A)
     bundles = gcs.list_ref_bundles(repo, ref)
 
-    assert gcs.chain_gaps(bundles) == []
+    assert chain.chain_gaps(bundles) == []
 
 
 def test_chain_gaps_flags_deltas_with_unprovided_base(repo):
@@ -165,7 +174,7 @@ def test_chain_gaps_flags_deltas_with_unprovided_base(repo):
     plant(repo, ref, SHA_D, base=SHA_C)
     bundles = gcs.list_ref_bundles(repo, ref)
 
-    gaps = gcs.chain_gaps(bundles)
+    gaps = chain.chain_gaps(bundles)
 
     assert [(b.base, b.sha) for b in gaps] == [(SHA_ORPHAN, SHA_C)]
 
@@ -177,7 +186,7 @@ def test_chain_garbage_empty_for_healthy_chain(repo):
     plant(repo, ref, SHA_C, base=SHA_B)
     bundles = gcs.list_ref_bundles(repo, ref)
 
-    assert gcs.chain_garbage(bundles) == []
+    assert chain.chain_garbage(bundles) == []
 
 
 def test_chain_garbage_flags_links_superseded_by_full_of_head(repo):
@@ -187,7 +196,7 @@ def test_chain_garbage_flags_links_superseded_by_full_of_head(repo):
     plant(repo, ref, SHA_B)
     bundles = gcs.list_ref_bundles(repo, ref)
 
-    garbage = {b.key for b in gcs.chain_garbage(bundles)}
+    garbage = {b.key for b in chain.chain_garbage(bundles)}
 
     assert garbage == {repo.key(ref, f"{SHA_A}.bundle"), repo.key(ref, f"{SHA_A}-{SHA_B}.bundle")}
 
@@ -200,7 +209,7 @@ def test_chain_garbage_flags_delta_on_no_heads_chain(repo):
     plant(repo, ref, SHA_B, base=SHA_ORPHAN)
     bundles = gcs.list_ref_bundles(repo, ref)
 
-    garbage = gcs.chain_garbage(bundles)
+    garbage = chain.chain_garbage(bundles)
 
     assert [b.key for b in garbage] == [repo.key(ref, f"{SHA_ORPHAN}-{SHA_B}.bundle")]
 
@@ -213,7 +222,7 @@ def test_chain_garbage_keeps_fork_loser_chains(repo):
     plant(repo, ref, SHA_D)
     bundles = gcs.list_ref_bundles(repo, ref)
 
-    assert gcs.chain_garbage(bundles) == []
+    assert chain.chain_garbage(bundles) == []
 
 
 def test_list_ref_bundles_ignores_nested_ref(repo):
@@ -269,6 +278,7 @@ def test_fresh_lock_blocks(repo):
 
 def test_release_keeps_foreign_lock(repo):
     first = gcs.acquire_lock(repo, "refs/heads/main", ttl=60)
+    assert first is not None
     age_object(repo, first.key, 120)
     second = gcs.acquire_lock(repo, "refs/heads/main", ttl=60)
     assert second is not None
@@ -283,3 +293,58 @@ def test_ref_lock_releases(repo):
     with gcs.ref_lock(repo, "refs/heads/main", ttl=60):
         assert gcs.acquire_lock(repo, "refs/heads/main", ttl=60) is None
     assert repo.bucket.objects == {}
+
+
+def test_read_bundle_header_uses_range_read_and_falls_back_on_large_header(repo):
+    # Normal header: range read stops at HEADER_CHUNK_BYTES even when PACK is huge
+    small_key = repo.key("refs/heads/main", f"{SHA_A}.bundle")
+    large_pack = f"# v2 git bundle\n{SHA_A} refs/heads/main\n\nPACK".encode() + b"x" * 20_000
+    repo.bucket.blob(small_key).upload_from_string(large_pack)
+    assert gcs.read_bundle_header(repo, small_key) == ([], [SHA_A])
+
+    # Header > 8 KB (many refs before blank line): falls back to full read and still parses tip
+    big_header_key = repo.key("refs/heads/other", f"{SHA_B}.bundle")
+    padding_lines = "".join(f"{SHA_A} refs/tags/t{i:04d}\n" for i in range(200))
+    big_body = f"# v2 git bundle\n{padding_lines}{SHA_B} refs/heads/other\n\nPACK".encode()
+    assert len(big_body) > gcs.HEADER_CHUNK_BYTES
+    repo.bucket.blob(big_header_key).upload_from_string(big_body)
+    prereqs, ref_shas = gcs.read_bundle_header(repo, big_header_key)
+    assert prereqs == []
+    assert SHA_B in ref_shas
+
+
+def test_snapshot_repo_collects_bundles_protected_and_locks_in_one_pass(repo):
+    plant(repo, "refs/heads/main", SHA_A)
+    gcs.protect_ref(repo, "refs/heads/main")
+    gcs.acquire_lock(repo, "refs/heads/main", ttl=60)
+
+    snap = gcs.snapshot_repo(repo)
+
+    assert list(snap.bundles) == ["refs/heads/main"]
+    assert snap.protected == {"refs/heads/main"}
+    assert len(snap.locks) == 1
+
+
+def test_release_lock_swallows_transient_api_error(repo, monkeypatch, caplog):
+    from google.api_core import exceptions as gcs_exceptions
+
+    lock = gcs.acquire_lock(repo, "refs/heads/main", ttl=60)
+    assert lock is not None
+
+    def fail_delete(self, *, if_generation_match=None):
+        raise gcs_exceptions.ServiceUnavailable("transient 503")
+
+    monkeypatch.setattr(type(repo.bucket.blob(lock.key)), "delete", fail_delete)
+
+    gcs.release_lock(repo, lock)  # must not raise
+    assert "failed to release lock" in caplog.text
+
+
+def test_delete_ref_guarded_enforces_protection_and_existence(repo):
+    with pytest.raises(gcs.RefNotFoundError):
+        gcs.delete_ref_guarded(repo, "refs/heads/missing", lock_ttl=60, require_exists=True)
+
+    plant(repo, "refs/heads/main", SHA_A)
+    gcs.protect_ref(repo, "refs/heads/main")
+    with pytest.raises(gcs.ProtectedRefError):
+        gcs.delete_ref_guarded(repo, "refs/heads/main", lock_ttl=60)

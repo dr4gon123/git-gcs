@@ -1,14 +1,14 @@
 # pyright: basic
 
 import io
-import subprocess
 from datetime import timedelta
 
 import pytest
 from conftest import commit, make_bundle, make_chain, run_git
 
-from git_gcs import gcs, remote
+from git_gcs import chain, gcs, remote
 from git_gcs.infra import Config
+from git_gcs.local_git import GitError, LocalGit
 
 URI = "gcs://bucket/my-repo"
 
@@ -157,17 +157,18 @@ def test_push_cleans_up_temp_refs(repo, conf, work_dir):
 
 
 def test_push_cleans_up_temp_refs_after_bundle_failure(repo, conf, work_dir, monkeypatch):
-    real_git = remote.git
+    real_run = LocalGit.run
 
-    def failing_git(*args):
+    def failing_run(self, *args, input_text=None):
         if args[:2] == ("bundle", "create"):
-            raise subprocess.CalledProcessError(128, "git bundle create")
-        return real_git(*args)
+            raise GitError(args, 128, "simulated bundle failure")
+        return real_run(self, *args, input_text=input_text)
 
-    monkeypatch.setattr(remote, "git", failing_git)
+    monkeypatch.setattr(LocalGit, "run", failing_run)
     commit(work_dir, "a")
 
-    assert _push(repo, conf, "refs/heads/main:refs/heads/main").startswith("error")
+    status = _push(repo, conf, "refs/heads/main:refs/heads/main")
+    assert status.startswith("error") and "simulated bundle failure" in status
     assert run_git(work_dir, "for-each-ref", "refs/gcs-temp") == ""
 
 
@@ -210,8 +211,8 @@ def test_push_lock_lost_during_delta_upload_leaves_fork(repo, conf, work_dir, mo
     # the disowned delta stays (kept bundles): it forked the chain; doctor resolves it later
     bundles = _ref_bundles(repo, "refs/heads/main")
     assert f"{base}-{fake}.bundle" in {b.key.rpartition("/")[2] for b in bundles}
-    assert len(gcs.head_bundles(bundles)) == 2
-    assert gcs.chain_gaps(bundles) == []
+    assert len(chain.head_bundles(bundles)) == 2
+    assert chain.chain_gaps(bundles) == []
 
 
 def test_invalid_refspec(repo, conf):
@@ -475,7 +476,12 @@ def test_fetch_fails_on_corrupt_bundle(repo, work_dir, clone_dir, monkeypatch):
 
 
 def test_option_cmd():
+    import logging
+
+    assert remote.option_cmd("option verbosity 2") == "ok"
+    assert logging.getLogger("git_gcs").level == logging.DEBUG
     assert remote.option_cmd("option verbosity 1") == "ok"
+    assert logging.getLogger("git_gcs").level == logging.WARNING
     assert remote.option_cmd("option verbosity x") == "unsupported"
     assert remote.option_cmd("option progress true") == "unsupported"
 
@@ -490,3 +496,20 @@ def test_protocol_session(repo, conf, work_dir):
     assert stdout.getvalue() == (
         f"push\nfetch\noption\n\nok refs/heads/main\n\n{sha} refs/heads/main\n@refs/heads/main HEAD\n\n"
     )
+
+
+def test_push_malformed_command_and_uri_sanitization(repo, conf, work_dir):
+    # Malformed push line without a space must return an error frame, not crash with IndexError
+    stdin = io.StringIO("push\n\n")
+    stdout = io.StringIO()
+    remote.run(repo, conf, URI, stdin, stdout)
+    assert stdout.getvalue() == "error  invalid refspec\n\n"
+
+    # Even if an untrusted URI containing newlines/quotes reaches push_refspec, output is one safe line
+    commit(work_dir, "a")
+    gcs.acquire_lock(repo, "refs/heads/main", ttl=60)
+    status = remote.push_refspec(
+        repo, conf, 'gcs://b/p\nok refs/heads/evil"x', "refs/heads/main:refs/heads/main"
+    )
+    assert "\n" not in status
+    assert status.count('"') == 2

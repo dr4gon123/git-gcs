@@ -40,6 +40,7 @@ build-backend = "setuptools.build_meta"
 dev = [
     "ruff",
     "pytest",
+    "basedpyright>=1.40.2",
 ]
 build = [
     "twine",
@@ -56,7 +57,14 @@ version_file = "src/git_gcs/_version.py"
 
 [tool.ruff]
 line-length = 111
+target-version = "py312"
 extend-exclude = ["src/git_gcs/_version.py"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "BLE", "S"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S603", "S607"]
 
 [tool.pytest.ini_options]
 addopts = "-ra"
@@ -66,4 +74,7 @@ markers = [
 ]
 
 [tool.basedpyright]
+pythonVersion = "3.12"
+typeCheckingMode = "standard"
+exclude = ["src/git_gcs/_version.py"]
 reportUnusedCallResult = false
