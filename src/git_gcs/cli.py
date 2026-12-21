@@ -37,8 +37,9 @@ def check_head(repo: gcs.Repo, head: str | None, refs: dict[str, str]) -> None:
     try:
         choice = input("Select new HEAD ref number (or Enter to skip): ").strip()
         if choice:
-            gcs.set_head(repo, choices[int(choice)])
-            print(f"HEAD updated to {choices[int(choice)]}")
+            selected = choices[int(choice)]
+            gcs.set_head(repo, selected)
+            print(f"HEAD updated to {selected}")
     except (ValueError, IndexError, EOFError):
         pass
 
@@ -72,6 +73,30 @@ def _render_repair(result: gcs.RepairResult) -> None:
             print(f"    Deleted {deleted} garbage bundle(s){tail}")
 
 
+def _unhealthy_message(report: gcs.RefReport) -> str:
+    health = report.health
+    sha = health.winner.sha[:12] if health.winner else "(none)"
+    match health.state:
+        case "fork":
+            return (
+                f"  FORK: {report.ref} has {report.heads_count} heads, "
+                f"clients see {sha}; --repair keeps the winner's chain"
+            )
+        case "gap":
+            base = (health.chain[0].base or "(none)")[:12]
+            return f"  GAP: {report.ref} is broken at {base}, fetch fails mid-walk; --repair cleans up"
+        case "redundant":
+            return (
+                f"  {report.ref}: a full of head {sha} covers {len(health.extra)} old link(s); "
+                "--repair finishes the compaction"
+            )
+        case _:
+            return (
+                f"  GARBAGE: {report.ref} has {len(health.extra)} bundle(s) on no head's chain; "
+                "--repair deletes them"
+            )
+
+
 def _render_chains(
     repo: gcs.Repo, reports: list[gcs.RefReport], repair: bool, lock_ttl: int, deep: bool
 ) -> None:
@@ -81,30 +106,10 @@ def _render_chains(
         return
     unhealthy = False
     for report in reports:
-        health = report.health
-        if health.state == "healthy" and not report.deep_bad:
+        if report.health.state == "healthy" and not report.deep_bad:
             continue
         unhealthy = True
-        sha = health.winner.sha[:12] if health.winner else "(none)"
-        match health.state:
-            case "fork":
-                print(
-                    f"  FORK: {report.ref} has {report.heads_count} heads, "
-                    f"clients see {sha}; --repair keeps the winner's chain"
-                )
-            case "gap":
-                base = (health.chain[0].base or "(none)")[:12]
-                print(f"  GAP: {report.ref} is broken at {base}, fetch fails mid-walk; --repair cleans up")
-            case "redundant":
-                print(
-                    f"  {report.ref}: a full of head {sha} covers {len(health.extra)} old link(s); "
-                    "--repair finishes the compaction"
-                )
-            case _:
-                print(
-                    f"  GARBAGE: {report.ref} has {len(health.extra)} bundle(s) on no head's chain; "
-                    "--repair deletes them"
-                )
+        print(_unhealthy_message(report))
         for key, reason in sorted(report.deep_bad.items()):
             print(f"    DEEP MISMATCH: {key} ({reason})")
         if repair:
@@ -249,6 +254,13 @@ def branch_name(value: str) -> str:
     return value
 
 
+def _add_lock_ttl_argument(
+    parser: argparse.ArgumentParser,
+    help_text: str = "Lock TTL in seconds (default: GIT_REMOTE_GCS_LOCK_TTL, or 60)",
+) -> None:
+    parser.add_argument("--lock-ttl", type=positive_int, default=None, help=help_text)
+
+
 def create_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="git-gcs", description="Management tools for git-remote-gcs repositories"
@@ -277,11 +289,9 @@ def create_parser() -> argparse.ArgumentParser:
         help="Also cross-check each bundle's header against its key (one range-read per object)",
     )
     doctor_parser.add_argument("--clear-locks", action="store_true", help="Remove locks older than --lock-ttl")
-    doctor_parser.add_argument(
-        "--lock-ttl",
-        type=positive_int,
-        default=None,
-        help="Lock TTL in seconds for stale lock detection (default: GIT_REMOTE_GCS_LOCK_TTL, or 60)",
+    _add_lock_ttl_argument(
+        doctor_parser,
+        "Lock TTL in seconds for stale lock detection (default: GIT_REMOTE_GCS_LOCK_TTL, or 60)",
     )
     doctor_parser.set_defaults(func=doctor_cmd)
 
@@ -294,12 +304,7 @@ def create_parser() -> argparse.ArgumentParser:
     compact_parser.add_argument(
         "--dry-run", action="store_true", help="Report chains without uploading or deleting"
     )
-    compact_parser.add_argument(
-        "--lock-ttl",
-        type=positive_int,
-        default=None,
-        help="Lock TTL in seconds (default: GIT_REMOTE_GCS_LOCK_TTL, or 60)",
-    )
+    _add_lock_ttl_argument(compact_parser)
     compact_parser.set_defaults(func=compact_cmd)
 
     protect_parser = subparsers.add_parser("protect", help="Protect a branch")
@@ -315,12 +320,7 @@ def create_parser() -> argparse.ArgumentParser:
     delete_parser = subparsers.add_parser("delete-branch", help="Delete a remote branch")
     delete_parser.add_argument("uri", help="GCS URI (gcs://bucket/prefix)")
     delete_parser.add_argument("-b", "--branch", type=branch_name, required=True, help="Branch to delete")
-    delete_parser.add_argument(
-        "--lock-ttl",
-        type=positive_int,
-        default=None,
-        help="Lock TTL in seconds (default: GIT_REMOTE_GCS_LOCK_TTL, or 60)",
-    )
+    _add_lock_ttl_argument(delete_parser)
     delete_parser.set_defaults(func=delete_branch_cmd)
 
     return parser

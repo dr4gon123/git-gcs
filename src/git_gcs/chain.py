@@ -87,8 +87,9 @@ def bundle_chain(bundles: list[Bundle], tip: str) -> list[Bundle]:
         if link is None:
             break
         chain.append(link)
-        if link.kind == "delta" and link.base is not None:
-            tip = link.base
+        if link.kind != "delta" or link.base is None:
+            break
+        tip = link.base
     chain.reverse()
     return chain
 
@@ -189,8 +190,6 @@ def plan_compaction(bundles: list[Bundle]) -> CompactionPlan:
     head = pick_head(bundles)
     if head is None:
         return CompactionPlan(status="no_head")
-    if len(bundles) == 1 and head.kind == "full":
-        return CompactionPlan(status="already_compact", head=head, heads_count=1)
     heads = {b.sha for b in head_bundles(bundles)}
     if len(heads) > 1:
         return CompactionPlan(status="fork", head=head, heads_count=len(heads))

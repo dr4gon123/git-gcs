@@ -84,17 +84,16 @@ def fetch_ref(
     needed = links[first_missing:]  # object-based: history shared with other fetched refs skips for free
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        download_items = [(link.key, Path(tmpdir) / f"{link.sha}.bundle") for link in needed]
-        key_to_sha = {link.key: link.sha for link in needed}
+        staged = [(link, Path(tmpdir) / f"{link.sha}.bundle") for link in needed]
+        key_to_sha = {link.key: link.sha for link, _ in staged}
         try:
-            gcs.download_blobs(repo, download_items)
+            gcs.download_blobs(repo, [(link.key, path) for link, path in staged])
         except gcs.BlobDownloadError as ex:
             bad_sha = key_to_sha.get(ex.key, sha)
             raise FetchError(f"chain for {ref} is broken at {bad_sha}; run git-gcs doctor {uri}") from ex
 
-        apply_items = [(link.sha, path) for link, (_, path) in zip(needed, download_items, strict=True)]
         try:
-            local.apply_bundles(apply_items)
+            local.apply_bundles([(link.sha, path) for link, path in staged])
         except BundleApplyError as ex:
             logger.debug("fetch of %s failed", ref, exc_info=ex)
             raise FetchError(f"chain for {ref} is broken at {ex.sha}; run git-gcs doctor {uri}") from ex
@@ -112,6 +111,59 @@ def _ensure_head(repo: gcs.Repo, dst: str) -> None:
         gcs.set_head(repo, dst)
 
 
+def _needs_pre_lock_full(
+    local: LocalGit, bundles: list[Bundle], sha: str, force: bool, max_chain: int
+) -> bool:
+    pre_head = chain.pick_head(bundles)
+    if force or pre_head is None:
+        return True
+    return chain.reaches_chain_limit(bundles, max_chain) and local.is_ancestor(pre_head.sha, sha)
+
+
+def _push_under_lock(
+    repo: gcs.Repo,
+    conf: Config,
+    local: LocalGit,
+    dst: str,
+    sha: str,
+    force: bool,
+    tmpdir: Path,
+    full: Path | None,
+) -> None:
+    full_path = tmpdir / f"{sha}.bundle"
+    with gcs.ref_lock(repo, dst, conf.lock_ttl) as lock:
+        # Classified under the lock, otherwise two concurrent pushes both pass and the second wins.
+        bundles = gcs.list_all_bundles(repo)  # one listing for the whole classification
+        refs = chain.head_refs(bundles)
+        head = refs.get(dst)
+        if force and gcs.is_protected(repo, dst):
+            raise PushRejectedError("branch is protected, force push not allowed")
+        if conflict := next((r for r in refs if gcs.is_nested(r, dst)), None):
+            raise PushRejectedError(f"conflicts with existing ref {conflict}")
+        if head == sha:
+            _ensure_head(repo, dst)  # a successful push keeps HEAD bookkeeping exact
+            return  # no-op: upload nothing (a forced no-op can't bundle either, empty range)
+        if head and not force and not local.is_ancestor(head, sha):
+            raise PushRejectedError("non-fast-forward update, use --force to override")
+        dst_bundles = bundles.get(dst, [])
+        if (
+            head is None
+            or force
+            or chain.chain_gaps(dst_bundles)
+            or (full is not None and chain.reaches_chain_limit(dst_bundles, conf.max_chain))
+        ):
+            if full is None:
+                full = local.create_full_bundle(sha, full_path)
+            new_key = gcs.upload_bundle(repo, dst, sha, full)
+            _check_lock(repo, lock, conf.lock_ttl)
+            gcs.delete_blobs(repo, [b.key for b in dst_bundles if b.key != new_key])
+        else:  # fast-forward: append one delta link, delete nothing
+            delta = local.create_delta_bundle(head, sha, tmpdir / f"{head}-{sha}.bundle")
+            gcs.upload_bundle(repo, dst, sha, delta, base=head)
+            _check_lock(repo, lock, conf.lock_ttl)
+        _ensure_head(repo, dst)
+
+
 def push_ref(
     repo: gcs.Repo,
     conf: Config,
@@ -123,51 +175,18 @@ def push_ref(
     local = git_repo or LocalGit()
     sha = local.rev_parse(src)
     logger.debug("pushing %s -> %s (%s)", src, dst, sha)
-    with tempfile.TemporaryDirectory() as tmpdir:
-        full_path = Path(tmpdir) / f"{sha}.bundle"
+    with tempfile.TemporaryDirectory() as tmpdir_name:
+        tmpdir = Path(tmpdir_name)
         # Fulls are the slow part and do not depend on remote state: build one pre-lock when the
         # push can already tell it will need one — a chain reset (force, new branch) or an
         # auto-compaction (fast-forward that would reach the chain limit; spec §3 step 3, §5).
         pre_bundles = gcs.list_ref_bundles(repo, dst)
-        pre_head = chain.pick_head(pre_bundles)
-        if force or pre_head is None:
-            full = local.create_full_bundle(sha, full_path)
-        elif chain.reaches_chain_limit(pre_bundles, conf.max_chain) and local.is_ancestor(pre_head.sha, sha):
-            full = local.create_full_bundle(sha, full_path)  # speculative: may become the compaction
-        else:
-            full = None
-
-        with gcs.ref_lock(repo, dst, conf.lock_ttl) as lock:
-            # Classified under the lock, otherwise two concurrent pushes both pass and the second wins.
-            bundles = gcs.list_all_bundles(repo)  # one listing for the whole classification
-            refs = chain.head_refs(bundles)
-            head = refs.get(dst)
-            if force and gcs.is_protected(repo, dst):
-                raise PushRejectedError("branch is protected, force push not allowed")
-            if conflict := next((r for r in refs if gcs.is_nested(r, dst)), None):
-                raise PushRejectedError(f"conflicts with existing ref {conflict}")
-            if head == sha:
-                _ensure_head(repo, dst)  # a successful push keeps HEAD bookkeeping exact
-                return  # no-op: upload nothing (a forced no-op can't bundle either, empty range)
-            if head and not force and not local.is_ancestor(head, sha):
-                raise PushRejectedError("non-fast-forward update, use --force to override")
-            dst_bundles = bundles.get(dst, [])
-            if (
-                head is None
-                or force
-                or chain.chain_gaps(dst_bundles)
-                or (full is not None and chain.reaches_chain_limit(dst_bundles, conf.max_chain))
-            ):
-                if full is None:
-                    full = local.create_full_bundle(sha, full_path)
-                new_key = gcs.upload_bundle(repo, dst, sha, full)
-                _check_lock(repo, lock, conf.lock_ttl)
-                gcs.delete_blobs(repo, [b.key for b in dst_bundles if b.key != new_key])
-            else:  # fast-forward: append one delta link, delete nothing
-                delta = local.create_delta_bundle(head, sha, Path(tmpdir) / f"{head}-{sha}.bundle")
-                gcs.upload_bundle(repo, dst, sha, delta, base=head)
-                _check_lock(repo, lock, conf.lock_ttl)
-            _ensure_head(repo, dst)
+        full = (
+            local.create_full_bundle(sha, tmpdir / f"{sha}.bundle")
+            if _needs_pre_lock_full(local, pre_bundles, sha, force, conf.max_chain)
+            else None
+        )
+        _push_under_lock(repo, conf, local, dst, sha, force, tmpdir, full)
 
 
 def delete_remote_ref(repo: gcs.Repo, conf: Config, dst: str) -> None:
@@ -188,7 +207,8 @@ def push_refspec(
     force = refspec.startswith("+")
     src, sep, dst = refspec.removeprefix("+").partition(":")
     if not sep or not gcs.is_valid_ref(dst):
-        target = to_one_line(dst or refspec) if (dst or refspec) else ""
+        raw_target = dst or refspec
+        target = to_one_line(raw_target) if raw_target else ""
         return f"error {target} invalid refspec"
 
     try:

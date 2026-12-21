@@ -1,10 +1,10 @@
 # pyright: basic
 
 import io
-from datetime import timedelta
+import logging
 
 import pytest
-from conftest import commit, make_bundle, make_chain, run_git
+from conftest import age_object, commit, make_bundle, make_chain, run_git, upload_chain
 
 from git_gcs import chain, gcs, remote
 from git_gcs.infra import Config
@@ -121,7 +121,7 @@ def test_repush_of_stored_sha_keeps_bundle(repo, conf, work_dir):
     # a leftover newer bundle, e.g. from a cleanup that failed
     other = "f" * 40
     repo.bucket.blob(f"my-repo/refs/heads/main/{other}.bundle").upload_from_string("x")
-    repo.bucket.objects[f"my-repo/refs/heads/main/{sha}.bundle"].updated -= timedelta(seconds=10)
+    age_object(repo, f"my-repo/refs/heads/main/{sha}.bundle", 10)
 
     assert _push(repo, conf, "+refs/heads/main:refs/heads/main") == "ok refs/heads/main"
     assert gcs.list_refs(repo) == {"refs/heads/main": sha}
@@ -385,10 +385,8 @@ def test_push_self_heals_broken_chain(repo, conf, work_dir):
     assert gcs.list_refs(repo) == {"refs/heads/main": second}
 
 
-def test_fetch_prefers_full_of_head(repo, conf, work_dir, clone_dir, monkeypatch):
-    shas, files = make_chain(work_dir, ["a", "b", "c"])
-    for filename, path in files.items():
-        _upload(repo, "refs/heads/main", filename, path)
+def test_fetch_prefers_full_of_head(repo, work_dir, clone_dir, monkeypatch):
+    shas, _ = upload_chain(repo, "refs/heads/main", work_dir, ["a", "b", "c"])
     full = make_bundle(work_dir, "head.bundle", "main")  # e.g. a compaction leftover full of the head
     _upload(repo, "refs/heads/main", f"{shas[-1]}.bundle", full)
 
@@ -401,7 +399,7 @@ def test_fetch_prefers_full_of_head(repo, conf, work_dir, clone_dir, monkeypatch
     assert run_git(clone_dir, "cat-file", "-t", shas[-1]) == "commit"
 
 
-def test_fetch_skips_present_prefix(repo, conf, work_dir, clone_dir, monkeypatch):
+def test_fetch_skips_present_prefix(repo, work_dir, clone_dir, monkeypatch):
     shas, files = make_chain(work_dir, ["a", "b", "c"])
     _upload(repo, "refs/heads/main", f"{shas[0]}.bundle", files[f"{shas[0]}.bundle"])
     _upload(repo, "refs/heads/main", f"{shas[0]}-{shas[1]}.bundle", files[f"{shas[0]}-{shas[1]}.bundle"])
@@ -418,10 +416,8 @@ def test_fetch_skips_present_prefix(repo, conf, work_dir, clone_dir, monkeypatch
     assert run_git(clone_dir, "cat-file", "-t", shas[2]) == "commit"
 
 
-def test_fetch_shares_history_across_refs(repo, conf, work_dir, clone_dir, monkeypatch):
-    shas, files = make_chain(work_dir, ["a", "b", "c"])
-    for filename, path in files.items():
-        _upload(repo, "refs/heads/main", filename, path)
+def test_fetch_shares_history_across_refs(repo, work_dir, clone_dir, monkeypatch):
+    shas, files = upload_chain(repo, "refs/heads/main", work_dir, ["a", "b", "c"])
     monkeypatch.chdir(clone_dir)
     remote.fetch_ref(repo, "refs/heads/main", shas[-1], _ref_bundles(repo, "refs/heads/main"), URI)
 
@@ -439,7 +435,7 @@ def test_fetch_shares_history_across_refs(repo, conf, work_dir, clone_dir, monke
     assert run_git(clone_dir, "cat-file", "-t", tip) == "commit"
 
 
-def test_fetch_reports_gap(repo, conf, work_dir, clone_dir, monkeypatch):
+def test_fetch_reports_gap(repo, work_dir, clone_dir, monkeypatch):
     shas, files = make_chain(work_dir, ["a", "b", "c"])
     _upload(repo, "refs/heads/main", f"{shas[0]}.bundle", files[f"{shas[0]}.bundle"])
     # the middle link is missing: nothing provides shas[1], so the chain cannot be applied
@@ -451,10 +447,8 @@ def test_fetch_reports_gap(repo, conf, work_dir, clone_dir, monkeypatch):
     assert str(ex.value) == f"chain for refs/heads/main is broken at {shas[-1]}; run git-gcs doctor {URI}"
 
 
-def test_fetch_cleans_up_temp_refs_after_failure(repo, conf, work_dir, tmp_path, monkeypatch):
-    shas, files = make_chain(work_dir, ["a", "b", "c", "d"])
-    for filename, path in files.items():
-        _upload(repo, "refs/heads/main", filename, path)
+def test_fetch_cleans_up_temp_refs_after_failure(repo, work_dir, tmp_path, monkeypatch):
+    shas, _ = upload_chain(repo, "refs/heads/main", work_dir, ["a", "b", "c", "d"])
     repo.bucket.blob(repo.key("refs/heads/main", f"{shas[1]}-{shas[2]}.bundle")).upload_from_string("garbage")
 
     broken = tmp_path / "broken-clone"
@@ -466,7 +460,7 @@ def test_fetch_cleans_up_temp_refs_after_failure(repo, conf, work_dir, tmp_path,
     assert run_git(broken, "for-each-ref", "refs/gcs-temp") == ""
 
 
-def test_fetch_fails_on_corrupt_bundle(repo, work_dir, clone_dir, monkeypatch):
+def test_fetch_fails_on_corrupt_bundle(repo, clone_dir, monkeypatch):
     sha = "a" * 40
     repo.bucket.blob(f"my-repo/refs/heads/main/{sha}.bundle").upload_from_string("garbage")
     monkeypatch.chdir(clone_dir)
@@ -476,8 +470,6 @@ def test_fetch_fails_on_corrupt_bundle(repo, work_dir, clone_dir, monkeypatch):
 
 
 def test_option_cmd():
-    import logging
-
     assert remote.option_cmd("option verbosity 2") == "ok"
     assert logging.getLogger("git_gcs").level == logging.DEBUG
     assert remote.option_cmd("option verbosity 1") == "ok"

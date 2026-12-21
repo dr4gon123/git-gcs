@@ -30,11 +30,11 @@ from google.cloud import storage
 
 from git_gcs import chain
 from git_gcs.chain import Bundle, ChainHealth
+from git_gcs.local_git import SHA_RE as SHA_RE
 from git_gcs.local_git import GitError, LocalGit, header_mismatch, parse_bundle_header
 
 logger = logging.getLogger(__name__)
 
-SHA_RE = re.compile(r"[0-9a-f]{40}")
 BUNDLE_KEY_RE = re.compile(r"^([0-9a-f]{40})(?:-([0-9a-f]{40}))?\.bundle$")
 LOCK_NAME = "LOCK.lock"
 PROTECTED_NAME = "PROTECTED"
@@ -91,8 +91,6 @@ class BlobLike(Protocol):
     ) -> None: ...
 
     def upload_from_filename(self, filename: str) -> None: ...
-
-    def download_as_text(self) -> str: ...
 
     def download_as_bytes(self, *, start: int | None = None, end: int | None = None) -> bytes: ...
 
@@ -340,9 +338,11 @@ def snapshot_repo(repo: Repo) -> RepoSnapshot:
             continue
         rel = _rel(repo, blob.name)
         ref, _, filename = rel.rpartition("/")
-        if filename == PROTECTED_NAME and is_valid_ref(ref):
+        if not is_valid_ref(ref):
+            continue
+        if filename == PROTECTED_NAME:
             protected.add(ref)
-        elif filename == LOCK_NAME and is_valid_ref(ref):
+        elif filename == LOCK_NAME:
             if (info := _parse_lock_info(repo, blob)) is not None:
                 locks.append(info)
         elif (bundle := _parse_bundle(repo, blob)) is not None:
@@ -396,6 +396,16 @@ def download_blob(repo: Repo, key: str, local_path: Path) -> None:
     logger.debug("downloaded %s", key)
 
 
+def _run_bounded[T](fn: Callable[[T], None], items: Sequence[T]) -> None:
+    if len(items) <= 1:
+        for item in items:
+            fn(item)
+        return
+    with ThreadPoolExecutor(max_workers=min(_MAX_WORKERS, len(items))) as pool:
+        for _ in pool.map(fn, items):
+            pass
+
+
 def download_blobs(repo: Repo, items: Sequence[tuple[str, Path]]) -> None:
     """Download `(key, local_path)` pairs using a bounded thread pool when multiple blobs are needed."""
 
@@ -406,13 +416,7 @@ def download_blobs(repo: Repo, items: Sequence[tuple[str, Path]]) -> None:
         except gcs_exceptions.GoogleAPIError as ex:
             raise BlobDownloadError(key, ex) from ex
 
-    if len(items) <= 1:
-        for item in items:
-            _one(item)
-        return
-    with ThreadPoolExecutor(max_workers=min(_MAX_WORKERS, len(items))) as pool:
-        for _ in pool.map(_one, items):
-            pass
+    _run_bounded(_one, items)
 
 
 def delete_blob(repo: Repo, key: str) -> None:
@@ -423,13 +427,7 @@ def delete_blob(repo: Repo, key: str) -> None:
 
 def delete_blobs(repo: Repo, keys: Sequence[str]) -> None:
     """Delete multiple blob keys using a bounded thread pool."""
-    if len(keys) <= 1:
-        for key in keys:
-            delete_blob(repo, key)
-        return
-    with ThreadPoolExecutor(max_workers=min(_MAX_WORKERS, len(keys))) as pool:
-        for _ in pool.map(lambda k: delete_blob(repo, k), keys):
-            pass
+    _run_bounded(lambda k: delete_blob(repo, k), keys)
 
 
 def _has_header_terminator(chunk: bytes) -> bool:
@@ -475,18 +473,22 @@ def delete_ref_guarded(repo: Repo, ref: str, lock_ttl: int, *, require_exists: b
     logger.debug("deleted ref %s", ref)
 
 
+def _create_lock_blob(blob: BlobLike, key: str, payload: str) -> Lock:
+    blob.upload_from_string(payload, content_type="application/json", if_generation_match=0)
+    if blob.generation is None:
+        raise RefLockError(f"GCS returned no generation for lock {key}")
+    return Lock(key=key, generation=blob.generation)
+
+
 def acquire_lock(repo: Repo, ref: str, ttl: int) -> Lock | None:
     key = repo.key(ref, LOCK_NAME)
     blob = repo.bucket.blob(key)
-    data = json.dumps(
+    payload = json.dumps(
         {"pid": os.getpid(), "host": os.getenv("COMPUTERNAME", os.getenv("HOSTNAME", "unknown"))}
     )
 
     try:
-        blob.upload_from_string(data, content_type="application/json", if_generation_match=0)
-        if blob.generation is None:
-            raise RefLockError(f"GCS returned no generation for lock {key}")
-        return Lock(key=key, generation=blob.generation)
+        return _create_lock_blob(blob, key, payload)
     except gcs_exceptions.PreconditionFailed:
         pass
 
@@ -504,13 +506,10 @@ def acquire_lock(repo: Repo, ref: str, ttl: int) -> Lock | None:
     logger.debug("replacing stale lock %s (%.0fs)", key, age)
     try:
         blob.delete(if_generation_match=blob.generation)
-        blob.upload_from_string(data, content_type="application/json", if_generation_match=0)
+        return _create_lock_blob(blob, key, payload)
     except (gcs_exceptions.PreconditionFailed, gcs_exceptions.NotFound):
         logger.debug("another client acquired lock %s first", key)
         return None
-    if blob.generation is None:
-        raise RefLockError(f"GCS returned no generation for lock {key}")
-    return Lock(key=key, generation=blob.generation)
 
 
 def holds_lock(repo: Repo, lock: Lock) -> bool:
@@ -621,12 +620,11 @@ def repair_ref(repo: Repo, ref: str, lock_ttl: int, *, deep: bool = False) -> Re
             fresh = list_ref_bundles(repo, ref)
             bad = deep_check_bundles(repo, fresh) if deep else {}
             health = chain.chain_health(fresh, bad)
-            deletes = health.extra
-            if deletes and not holds_lock(repo, lock):
+            deleted_keys = [b.key for b in health.extra]
+            if deleted_keys and not holds_lock(repo, lock):
                 return RepairResult(ref=ref, status="lock_lost", health=health)
-            if deletes:
-                delete_blobs(repo, [b.key for b in deletes])
-            deleted_keys = [b.key for b in deletes]
+            if deleted_keys:
+                delete_blobs(repo, deleted_keys)
             if health.state == "healthy":
                 return RepairResult(ref=ref, status="nothing_to_repair", health=health)
             if health.state == "gap":
@@ -634,6 +632,29 @@ def repair_ref(repo: Repo, ref: str, lock_ttl: int, *, deep: bool = False) -> Re
             return RepairResult(ref=ref, status="repaired", health=health, deleted_keys=deleted_keys)
     except RefLockError as ex:
         return RepairResult(ref=ref, status="skipped", reason=str(ex))
+
+
+def _apply_compaction(repo: Repo, ref: str, head_sha: str, bundle_path: Path, lock_ttl: int) -> CompactResult:
+    with ref_lock(repo, ref, lock_ttl) as lock:
+        fresh = list_ref_bundles(repo, ref)
+        fresh_head = chain.pick_head(fresh)
+        if fresh_head is None or fresh_head.sha != head_sha:
+            now = fresh_head.sha[:12] if fresh_head else "(none)"
+            return CompactResult(ref=ref, status="head_moved", head_sha=head_sha, reason=now)
+        deletes = chain.compaction_deletes(fresh, head_sha)
+        if not deletes:
+            return CompactResult(ref=ref, status="already_compact", head_sha=head_sha)
+        upload_bundle(repo, ref, head_sha, bundle_path)
+        if not holds_lock(repo, lock):
+            return CompactResult(ref=ref, status="lock_lost", head_sha=head_sha)
+        delete_blobs(repo, [b.key for b in deletes])
+        return CompactResult(
+            ref=ref,
+            status="compacted",
+            head_sha=head_sha,
+            deletes=deletes,
+            delete_bytes=sum(b.size for b in deletes),
+        )
 
 
 def compact_ref(
@@ -647,16 +668,12 @@ def compact_ref(
 ) -> CompactResult:
     """Collapse one ref's chain into a single full bundle of its head; never moves a head."""
     plan = chain.plan_compaction(bundles)
-    if plan.status == "no_head":
-        return CompactResult(ref=ref, status="no_head")
-    if plan.status == "already_compact":
-        return CompactResult(ref=ref, status="already_compact", head_sha=plan.head.sha if plan.head else None)
-    if plan.status == "fork":
+    if plan.status != "compact":
         return CompactResult(
             ref=ref,
-            status="fork",
+            status=plan.status,
             head_sha=plan.head.sha if plan.head else None,
-            heads_count=plan.heads_count,
+            heads_count=plan.heads_count if plan.status == "fork" else 0,
         )
     if plan.head is None:
         return CompactResult(ref=ref, status="no_head")
@@ -675,26 +692,7 @@ def compact_ref(
     try:
         with tempfile.TemporaryDirectory() as tmpdir:
             path = git_repo.create_full_bundle(head.sha, Path(tmpdir) / f"{head.sha}.bundle")
-            with ref_lock(repo, ref, lock_ttl) as lock:
-                fresh = list_ref_bundles(repo, ref)
-                fresh_head = chain.pick_head(fresh)
-                if fresh_head is None or fresh_head.sha != head.sha:
-                    now = fresh_head.sha[:12] if fresh_head else "(none)"
-                    return CompactResult(ref=ref, status="head_moved", head_sha=head.sha, reason=now)
-                deletes = chain.compaction_deletes(fresh, head.sha)
-                if not deletes:
-                    return CompactResult(ref=ref, status="already_compact", head_sha=head.sha)
-                upload_bundle(repo, ref, head.sha, path)
-                if not holds_lock(repo, lock):
-                    return CompactResult(ref=ref, status="lock_lost", head_sha=head.sha)
-                delete_blobs(repo, [b.key for b in deletes])
-                return CompactResult(
-                    ref=ref,
-                    status="compacted",
-                    head_sha=head.sha,
-                    deletes=deletes,
-                    delete_bytes=sum(b.size for b in deletes),
-                )
+            return _apply_compaction(repo, ref, head.sha, path, lock_ttl)
     except (RefLockError, GitError) as ex:
         return CompactResult(ref=ref, status="skipped", head_sha=head.sha, reason=str(ex))
 

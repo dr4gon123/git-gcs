@@ -1,7 +1,11 @@
 # pyright: basic
 
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+
 import pytest
 from conftest import age_object, plant
+from google.api_core import exceptions as gcs_exceptions
 
 from git_gcs import chain, gcs
 
@@ -371,8 +375,6 @@ def test_snapshot_repo_collects_bundles_protected_and_locks_in_one_pass(repo):
 
 
 def test_release_lock_swallows_transient_api_error(repo, monkeypatch, caplog):
-    from google.api_core import exceptions as gcs_exceptions
-
     lock = gcs.acquire_lock(repo, "refs/heads/main", ttl=60)
     assert lock is not None
 
@@ -396,9 +398,6 @@ def test_delete_ref_guarded_enforces_protection_and_existence(repo):
 
 
 def test_server_clock_uses_http_date_header_and_monotonic_delta():
-    from datetime import UTC, datetime
-    from types import SimpleNamespace
-
     clock = gcs._ServerClock()
     # Observe a server timestamp far in the past relative to local wall clock
     clock.observe_response(SimpleNamespace(headers={"Date": "Mon, 01 Jan 2024 00:00:00 GMT"}))
@@ -415,8 +414,6 @@ def test_server_clock_uses_http_date_header_and_monotonic_delta():
 
 
 def test_acquire_lock_uses_repo_server_clock_against_local_skew(repo):
-    from datetime import UTC, datetime, timedelta
-
     # Simulate GCS server time 10 minutes behind local wall clock
     server_time = datetime.now(UTC) - timedelta(minutes=10)
     skewed_repo = gcs.Repo(bucket=repo.bucket, prefix=repo.prefix, now=lambda: server_time)

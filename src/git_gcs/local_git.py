@@ -94,29 +94,25 @@ class LocalGit:
             raise GitError(("rev-parse", "--verify", rev), 128, f"invalid revision '{rev}'")
         return self.run("rev-parse", "--verify", "--end-of-options", rev)
 
-    def is_ancestor(self, ancestor: str, descendant: str) -> bool:
-        if not SHA_RE.fullmatch(ancestor) or not SHA_RE.fullmatch(descendant):
-            return False
-        logger.debug("running git merge-base --is-ancestor %s %s", ancestor[:12], descendant[:12])
+    def _succeeds(self, *args: str) -> bool:
+        logger.debug("running git %s", " ".join(args))
         res = subprocess.run(  # noqa: S603
-            ["git", "merge-base", "--is-ancestor", ancestor, descendant],  # noqa: S607
+            ["git", *args],  # noqa: S607
             cwd=self.cwd,
             capture_output=True,
             check=False,
         )
         return res.returncode == 0
 
+    def is_ancestor(self, ancestor: str, descendant: str) -> bool:
+        if not SHA_RE.fullmatch(ancestor) or not SHA_RE.fullmatch(descendant):
+            return False
+        return self._succeeds("merge-base", "--is-ancestor", ancestor, descendant)
+
     def has_object(self, sha: str) -> bool:
         if not SHA_RE.fullmatch(sha):
             return False
-        logger.debug("running git cat-file -e %s", sha[:12])
-        res = subprocess.run(  # noqa: S603
-            ["git", "cat-file", "-e", sha],  # noqa: S607
-            cwd=self.cwd,
-            capture_output=True,
-            check=False,
-        )
-        return res.returncode == 0
+        return self._succeeds("cat-file", "-e", sha)
 
     def missing_objects(self, shas: Sequence[str]) -> set[str]:
         """Return the subset of `shas` absent from the local object database in one subprocess."""
@@ -124,18 +120,8 @@ class LocalGit:
         missing: set[str] = {s for s in shas if not SHA_RE.fullmatch(s)}
         if not valid:
             return missing
-        logger.debug("running git cat-file --batch-check for %d object(s)", len(valid))
-        res = subprocess.run(  # noqa: S603
-            ["git", "cat-file", "--batch-check=%(objectname)"],  # noqa: S607
-            cwd=self.cwd,
-            input="\n".join(valid) + "\n",
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if res.returncode != 0:
-            raise GitError(("cat-file", "--batch-check"), res.returncode, res.stderr)
-        for sha, line in zip(valid, res.stdout.splitlines(), strict=False):
+        output = self.run("cat-file", "--batch-check=%(objectname)", input_text="\n".join(valid) + "\n")
+        for sha, line in zip(valid, output.splitlines(), strict=False):
             if line.endswith(" missing"):
                 missing.add(sha)
         return missing

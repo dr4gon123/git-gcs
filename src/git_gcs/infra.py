@@ -21,6 +21,23 @@ def resolve_lock_ttl(explicit: int | None) -> int:
     return Config.from_env().lock_ttl
 
 
+def _env_int(name: str, default: str, *, min_value: int) -> int:
+    raw = os.getenv(name, default)
+    try:
+        value = int(raw)
+    except ValueError as ex:
+        raise ConfigLoadError(f"{name} must be an integer, got '{raw}'") from ex
+    if value < min_value:
+        if min_value == 1:
+            requirement = "positive"
+        elif min_value == 0:
+            requirement = "zero or positive"
+        else:
+            requirement = f">= {min_value}"
+        raise ConfigLoadError(f"{name} must be {requirement}, got {value}")
+    return value
+
+
 @dataclass(frozen=True)
 class Config:
     verbose: bool
@@ -29,20 +46,8 @@ class Config:
 
     @classmethod
     def from_env(cls) -> "Config":
-        raw_ttl = os.getenv("GIT_REMOTE_GCS_LOCK_TTL", "60")
-        try:
-            lock_ttl = int(raw_ttl)
-        except ValueError as ex:
-            raise ConfigLoadError(f"GIT_REMOTE_GCS_LOCK_TTL must be an integer, got '{raw_ttl}'") from ex
-        if lock_ttl <= 0:
-            raise ConfigLoadError(f"GIT_REMOTE_GCS_LOCK_TTL must be positive, got {lock_ttl}")
-        raw_chain = os.getenv("GIT_REMOTE_GCS_MAX_CHAIN", "20")
-        try:
-            max_chain = int(raw_chain)
-        except ValueError as ex:
-            raise ConfigLoadError(f"GIT_REMOTE_GCS_MAX_CHAIN must be an integer, got '{raw_chain}'") from ex
-        if max_chain < 0:
-            raise ConfigLoadError(f"GIT_REMOTE_GCS_MAX_CHAIN must be zero or positive, got {max_chain}")
+        lock_ttl = _env_int("GIT_REMOTE_GCS_LOCK_TTL", "60", min_value=1)
+        max_chain = _env_int("GIT_REMOTE_GCS_MAX_CHAIN", "20", min_value=0)
         return cls(verbose=env_verbose(), lock_ttl=lock_ttl, max_chain=max_chain)
 
 

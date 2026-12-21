@@ -1,7 +1,5 @@
 # pyright: basic
 
-from datetime import timedelta
-
 import pytest
 from conftest import age_object, commit, make_bundle, plant, run_git, upload_chain
 
@@ -13,7 +11,7 @@ ORPHAN = "0" * 40  # 40-hex but never planted: no bundle provides it
 def _stale_lock(repo) -> gcs.Lock:
     lock = gcs.acquire_lock(repo, "refs/heads/main", ttl=60)
     assert lock is not None
-    repo.bucket.objects[lock.key].time_created -= timedelta(seconds=120)
+    age_object(repo, lock.key, 120)
     return lock
 
 
@@ -129,8 +127,8 @@ def test_compact_collapses_all_refs_and_keeps_heads(repo, work_dir, capsys):
 def test_compact_dry_run_reports_without_mutating(repo, work_dir, capsys):
     shas, files = upload_chain(repo, "refs/heads/main", work_dir, ["a", "b", "c"])
     # a chain this clone knows nothing about: dry-run reports the skip with its reason too
-    repo.bucket.blob(repo.key("refs/heads/ghost", f"{'e' * 40}.bundle")).upload_from_string("")
-    repo.bucket.blob(repo.key("refs/heads/ghost", f"{'e' * 40}-{'f' * 40}.bundle")).upload_from_string("")
+    plant(repo, "refs/heads/ghost", "e" * 40)
+    plant(repo, "refs/heads/ghost", "f" * 40, base="e" * 40)
     before = dict(repo.bucket.objects)
     expected_bytes = sum(path.stat().st_size for path in files.values())
 
@@ -164,10 +162,8 @@ def test_compact_finishes_crash_leftovers(repo, work_dir, capsys):
 
 def test_compact_skips_ref_missing_locally(repo, work_dir, capsys):
     # a chain pushed by another client; this clone's local repo lacks the tip
-    repo.bucket.blob(repo.key("refs/heads/remote-only", f"{'e' * 40}.bundle")).upload_from_string("")
-    repo.bucket.blob(repo.key("refs/heads/remote-only", f"{'e' * 40}-{'f' * 40}.bundle")).upload_from_string(
-        ""
-    )
+    plant(repo, "refs/heads/remote-only", "e" * 40)
+    plant(repo, "refs/heads/remote-only", "f" * 40, base="e" * 40)
     before = set(repo.bucket.objects)
 
     cli.compact_repo(repo, lock_ttl=60)
@@ -179,7 +175,7 @@ def test_compact_skips_ref_missing_locally(repo, work_dir, capsys):
 
 def test_compact_skips_forks(repo, work_dir, capsys):
     upload_chain(repo, "refs/heads/main", work_dir, ["a", "b"])
-    repo.bucket.blob(repo.key("refs/heads/main", f"{'e' * 40}.bundle")).upload_from_string("")  # fork head
+    plant(repo, "refs/heads/main", "e" * 40)  # fork head
     before = set(repo.bucket.objects)
 
     cli.compact_repo(repo, lock_ttl=60)
@@ -202,8 +198,9 @@ def test_compact_cmd_honors_env_lock_ttl_when_flag_absent(repo, work_dir, monkey
     cli.compact_cmd(args)
 
     # the env TTL keeps the 300s lock fresh: compact skips instead of stealing it
-    assert "skipped, failed to acquire ref lock" in capsys.readouterr().out
-    assert "compacted" not in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "skipped, failed to acquire ref lock" in out
+    assert "compacted" not in out
 
 
 def test_compact_cmd_lock_ttl_flag_overrides_env(repo, work_dir, monkeypatch, capsys):
@@ -429,7 +426,7 @@ def test_deep_never_compares_the_ref_name(repo, work_dir, capsys):
     assert "All chains healthy." in capsys.readouterr().out
 
 
-def test_doctor_flags_are_repair_and_deep(repo):
+def test_doctor_flags_are_repair_and_deep():
     args = cli.create_parser().parse_args(["-v", "doctor", "gcs://b/p", "--repair", "--deep", "--clear-locks"])
     assert args.verbose and args.repair and args.deep and args.clear_locks
     assert args.lock_ttl is None

@@ -6,7 +6,6 @@ from git_gcs.chain import Bundle
 SHA_A = "a" * 40
 SHA_B = "b" * 40
 SHA_C = "c" * 40
-SHA_D = "d" * 40
 T0 = datetime(2026, 1, 1, tzinfo=UTC)
 
 

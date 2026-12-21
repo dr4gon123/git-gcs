@@ -93,9 +93,6 @@ class FakeBlob:
     def upload_from_filename(self, filename):
         self.upload_from_string(Path(filename).read_bytes())
 
-    def download_as_text(self) -> str:
-        return self._current().data.decode()
-
     def download_as_bytes(self, start: int | None = None, end: int | None = None) -> bytes:
         data = self._current().data
         if start is None and end is None:
