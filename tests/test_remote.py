@@ -4,7 +4,7 @@ import io
 import logging
 
 import pytest
-from conftest import age_object, commit, make_bundle, make_chain, run_git, upload_chain
+from conftest import FakeBucket, age_object, commit, make_bundle, make_chain, run_git, upload_chain
 
 from git_gcs import chain, gcs, remote
 from git_gcs.infra import Config
@@ -511,3 +511,32 @@ def test_push_malformed_command_and_uri_sanitization(repo, conf, work_dir):
     assert bad_status.startswith("error ")
     assert "\n" not in bad_status
     assert '"' not in bad_status
+
+
+def test_push_fetch_roundtrip_with_spaces_in_prefix(conf, work_dir, clone_dir, monkeypatch):
+    spaced_uri = "gcs://my-bucket/MY CLIENT.git"
+    bucket_name, prefix = gcs.parse_uri(spaced_uri)
+    assert (bucket_name, prefix) == ("my-bucket", "MY CLIENT.git")
+    spaced_repo = gcs.Repo(bucket=FakeBucket(), prefix=prefix)
+
+    commit(work_dir, "a")
+    assert (
+        remote.push_refspec(spaced_repo, conf, spaced_uri, "refs/heads/main:refs/heads/main")
+        == "ok refs/heads/main"
+    )
+    second_sha = commit(work_dir, "b")
+    assert (
+        remote.push_refspec(spaced_repo, conf, spaced_uri, "refs/heads/main:refs/heads/main")
+        == "ok refs/heads/main"
+    )
+    assert remote.list_cmd(spaced_repo) == [f"{second_sha} refs/heads/main", "@refs/heads/main HEAD"]
+
+    monkeypatch.chdir(clone_dir)
+    remote.fetch_ref(
+        spaced_repo,
+        "refs/heads/main",
+        second_sha,
+        _ref_bundles(spaced_repo, "refs/heads/main"),
+        spaced_uri,
+    )
+    assert run_git(clone_dir, "cat-file", "-t", second_sha) == "commit"

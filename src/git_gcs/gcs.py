@@ -255,7 +255,9 @@ def is_valid_bucket_name(bucket: str) -> bool:
 
 
 def parse_uri(uri: str) -> tuple[str, str]:
-    if not uri or any(ord(c) < 0x20 or ord(c) == 0x7F or c.isspace() or c in "\"'" for c in uri):
+    if not uri or any(
+        ord(c) < 0x20 or ord(c) == 0x7F or (c.isspace() and c != " ") or c in "\"'" for c in uri
+    ):
         raise ValueError(f"invalid GCS URI: {uri!r}")
     match = re.fullmatch(r"gcs://([^/]+)(?:/(.+))?", uri.rstrip("/"))
     if not match:

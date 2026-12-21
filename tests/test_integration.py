@@ -58,6 +58,32 @@ def test_push_and_clone(work_dir, uri, tmp_path):
     assert run_git(clone, "rev-parse", "v1") == sha
 
 
+def test_push_and_clone_with_spaces_in_prefix(bucket, run_prefix, git_env, monkeypatch, tmp_path):
+    monkeypatch.setenv("PATH", f"{os.path.dirname(sys.executable)}{os.pathsep}{os.environ['PATH']}")
+    spaced_uri = f"gcs://{bucket.name}/{run_prefix}/MY CLIENT.git"
+    work = tmp_path / "work"
+    work.mkdir()
+    run_git(work, "init", "-q", "-b", "main")
+    run_git(work, "remote", "add", "origin", spaced_uri)
+
+    commit(work, "a")
+    run_git(work, "push", "-q", "origin", "main")
+    second = commit(work, "b")
+    run_git(work, "push", "-q", "origin", "main")
+
+    run_git(tmp_path, "clone", "-q", spaced_uri, "clone")
+
+    clone = tmp_path / "clone"
+    assert run_git(clone, "rev-parse", "HEAD") == second
+    assert (clone / "a").read_text() == "a"
+    assert (clone / "b").read_text() == "b"
+
+    res = subprocess.run(
+        ["git-gcs", "doctor", spaced_uri], cwd=work, capture_output=True, text=True, check=True
+    )
+    assert "All chains healthy." in res.stdout
+
+
 def test_incremental_push_then_clone(work_dir, uri, repo, tmp_path):
     first = commit(work_dir, "a")
     run_git(work_dir, "push", "-q", "origin", "main")

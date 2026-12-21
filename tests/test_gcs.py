@@ -19,6 +19,9 @@ SHA_ORPHAN = "0" * 40  # 40-hex but never planted: no bundle provides it
 def test_parse_uri():
     assert gcs.parse_uri("gcs://bucket") == ("bucket", "")
     assert gcs.parse_uri("gcs://bucket/team/repo/") == ("bucket", "team/repo")
+    assert gcs.parse_uri("gcs://my-bucket/MY CLIENT.git") == ("my-bucket", "MY CLIENT.git")
+    assert gcs.parse_uri("gcs://bucket/team name/MY CLIENT.git/") == ("bucket", "team name/MY CLIENT.git")
+    assert gcs.parse_uri("gcs://bucket/with space") == ("bucket", "with space")
     assert gcs.parse_uri("gcs://abc/repo") == ("abc", "repo")
     assert gcs.parse_uri("gcs://my_bucket-1.example.com/repo") == ("my_bucket-1.example.com", "repo")
     assert gcs.parse_uri(f"gcs://{'a' * 63}/repo") == ("a" * 63, "repo")
@@ -28,8 +31,16 @@ def test_parse_uri():
     for bad in [
         "gs://bucket/repo",
         "gcs://bucket/repo\nok refs/heads/main",
+        "gcs://bucket/repo\twith\ttab",
+        "gcs://bucket/repo\rwith\rcr",
+        "gcs://bucket/repo\x7fdel",
+        "gcs://bucket/repo\u00a0nbsp",
         'gcs://bucket/repo"injected',
-        "gcs://bucket/with space",
+        "gcs://bucket/repo'injected",
+        "gcs://my bucket/repo",
+        "gcs://bucket /repo",
+        "gcs:// bucket/repo",
+        " gcs://bucket/repo",
         "gcs://bucket/../escape",
         "gcs://../repo",
         "gcs://bucket/a//b",
