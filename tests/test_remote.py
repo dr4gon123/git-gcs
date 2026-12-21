@@ -513,3 +513,9 @@ def test_push_malformed_command_and_uri_sanitization(repo, conf, work_dir):
     )
     assert "\n" not in status
     assert status.count('"') == 2
+
+    # Invalid refspec containing newlines/quotes is also sanitized to one safe line
+    bad_status = remote.push_refspec(repo, conf, URI, 'refs/heads/main:refs/heads/bad\nok refs/heads/evil"x')
+    assert bad_status.startswith("error ")
+    assert "\n" not in bad_status
+    assert '"' not in bad_status

@@ -15,6 +15,12 @@ SHA_ORPHAN = "0" * 40  # 40-hex but never planted: no bundle provides it
 def test_parse_uri():
     assert gcs.parse_uri("gcs://bucket") == ("bucket", "")
     assert gcs.parse_uri("gcs://bucket/team/repo/") == ("bucket", "team/repo")
+    assert gcs.parse_uri("gcs://abc/repo") == ("abc", "repo")
+    assert gcs.parse_uri("gcs://my_bucket-1.example.com/repo") == ("my_bucket-1.example.com", "repo")
+    assert gcs.parse_uri(f"gcs://{'a' * 63}/repo") == ("a" * 63, "repo")
+    long_domain = f"{'a' * 63}.{'b' * 63}.{'c' * 63}.com"
+    assert len(long_domain) <= 222
+    assert gcs.parse_uri(f"gcs://{long_domain}/repo") == (long_domain, "repo")
     for bad in [
         "gs://bucket/repo",
         "gcs://bucket/repo\nok refs/heads/main",
@@ -23,6 +29,21 @@ def test_parse_uri():
         "gcs://bucket/../escape",
         "gcs://../repo",
         "gcs://bucket/a//b",
+        "gcs://ab/repo",  # shorter than 3 chars
+        f"gcs://{'a' * 64}/repo",  # standard bucket > 63 chars
+        f"gcs://{'a' * 64}.com/repo",  # dot-separated label > 63 chars
+        f"gcs://{'a' * 60}.{'b' * 60}.{'c' * 60}.{'d' * 60}/repo",  # > 222 chars
+        "gcs://MyBucket/repo",  # uppercase not allowed
+        "gcs://-bucket/repo",  # cannot start with dash
+        "gcs://bucket-/repo",  # cannot end with dash
+        "gcs://.bucket/repo",  # cannot start with dot
+        "gcs://bucket./repo",  # cannot end with dot
+        "gcs://my..bucket/repo",  # empty dot-separated label
+        "gcs://192.168.5.4/repo",  # IPv4 dotted-decimal not allowed
+        "gcs://goog-bucket/repo",  # cannot start with 'goog'
+        "gcs://my-google-bucket/repo",  # cannot contain 'google'
+        "gcs://bucket?foo=bar/repo",  # URL query metacharacter
+        "gcs://bucket#frag/repo",  # URL fragment metacharacter
     ]:
         with pytest.raises(ValueError):
             gcs.parse_uri(bad)
@@ -312,6 +333,30 @@ def test_read_bundle_header_uses_range_read_and_falls_back_on_large_header(repo)
     assert prereqs == []
     assert SHA_B in ref_shas
 
+    # Unterminated header exceeding MAX_HEADER_BYTES is rejected instead of downloading whole object
+    huge_key = repo.key("refs/heads/huge", f"{SHA_C}.bundle")
+    repo.bucket.blob(huge_key).upload_from_string(b"x" * (gcs.MAX_HEADER_BYTES + 1024))
+    with pytest.raises(ValueError, match="exceeds"):
+        gcs.read_bundle_header(repo, huge_key)
+    bad = gcs.deep_check_bundles(repo, gcs.list_ref_bundles(repo, "refs/heads/huge"))
+    assert huge_key in bad
+    assert "unreadable" in bad[huge_key]
+
+
+def test_metadata_reads_are_bounded(repo):
+    # Oversized HEAD only reads up to MAX_METADATA_BYTES
+    repo.bucket.blob(repo.key("HEAD")).upload_from_string("a" * (gcs.MAX_METADATA_BYTES * 3))
+    head = gcs.get_head(repo)
+    assert head is not None
+    assert len(head) == gcs.MAX_METADATA_BYTES
+
+    # Oversized LOCK.lock falls back to host="unknown" without reading the whole object
+    lock_key = repo.key("refs/heads/main", gcs.LOCK_NAME)
+    repo.bucket.blob(lock_key).upload_from_string('{"host":"' + "h" * (gcs.MAX_METADATA_BYTES * 2) + '"}')
+    locks = gcs.list_locks(repo)
+    assert len(locks) == 1
+    assert locks[0].host == "unknown"
+
 
 def test_snapshot_repo_collects_bundles_protected_and_locks_in_one_pass(repo):
     plant(repo, "refs/heads/main", SHA_A)
@@ -348,3 +393,42 @@ def test_delete_ref_guarded_enforces_protection_and_existence(repo):
     gcs.protect_ref(repo, "refs/heads/main")
     with pytest.raises(gcs.ProtectedRefError):
         gcs.delete_ref_guarded(repo, "refs/heads/main", lock_ttl=60)
+
+
+def test_server_clock_uses_http_date_header_and_monotonic_delta():
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    clock = gcs._ServerClock()
+    # Observe a server timestamp far in the past relative to local wall clock
+    clock.observe_response(SimpleNamespace(headers={"Date": "Mon, 01 Jan 2024 00:00:00 GMT"}))
+    t1 = clock.now()
+    assert t1.year == 2024 and t1.month == 1 and t1.day == 1
+    assert t1.tzinfo == UTC
+
+    # Malformed or missing Date headers do not overwrite a valid anchor
+    clock.observe_response(SimpleNamespace(headers={"Date": "not-a-date"}))
+    clock.observe_response(SimpleNamespace(headers={}))
+    t2 = clock.now()
+    assert t2 >= t1
+    assert (t2 - datetime(2024, 1, 1, tzinfo=UTC)).total_seconds() < 5
+
+
+def test_acquire_lock_uses_repo_server_clock_against_local_skew(repo):
+    from datetime import UTC, datetime, timedelta
+
+    # Simulate GCS server time 10 minutes behind local wall clock
+    server_time = datetime.now(UTC) - timedelta(minutes=10)
+    skewed_repo = gcs.Repo(bucket=repo.bucket, prefix=repo.prefix, now=lambda: server_time)
+
+    lock = gcs.acquire_lock(skewed_repo, "refs/heads/main", ttl=60)
+    assert lock is not None
+    # Stamp the lock with server time (10 min behind local clock, but 0s old on server clock)
+    obj = repo.bucket.objects[lock.key]
+    obj.time_created = server_time
+    obj.updated = server_time
+
+    # Must NOT be considered stale even though local wall clock is 600s ahead
+    assert gcs.acquire_lock(skewed_repo, "refs/heads/main", ttl=60) is None
+    locks = gcs.list_locks(skewed_repo)
+    assert len(locks) == 1 and locks[0].age == pytest.approx(0.0, abs=1.0)
