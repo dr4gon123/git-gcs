@@ -8,16 +8,20 @@ Storage layout in GCS:
     <prefix>/<ref>/PROTECTED                   - marker for protected branches
 """
 
+import ipaddress
 import json
 import logging
 import os
 import re
 import tempfile
-from collections.abc import Iterable, Iterator, Sequence
+import threading
+import time
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Literal, Protocol
 
@@ -35,7 +39,10 @@ BUNDLE_KEY_RE = re.compile(r"^([0-9a-f]{40})(?:-([0-9a-f]{40}))?\.bundle$")
 LOCK_NAME = "LOCK.lock"
 PROTECTED_NAME = "PROTECTED"
 HEADER_CHUNK_BYTES = 8192
+MAX_HEADER_BYTES = 1024 * 1024
+MAX_METADATA_BYTES = 4096
 _MAX_WORKERS = 8
+_BUCKET_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*[a-z0-9]$")
 
 
 class RefLockError(Exception):
@@ -104,15 +111,58 @@ class BucketLike(Protocol):
     def list_blobs(self, *, prefix: str | None = None) -> Iterable[BlobLike]: ...
 
 
+class _ServerClock:
+    """Tracks GCS server UTC time from HTTP Date response headers, advancing via monotonic clock."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._anchor: tuple[datetime, float] | None = None
+
+    def attach(self, client: object) -> None:
+        hooks = getattr(getattr(client, "_http", None), "hooks", None)
+        if isinstance(hooks, dict):
+            hooks.setdefault("response", []).append(self.observe_response)
+
+    def observe_response(self, response: object, *_args: object, **_kwargs: object) -> None:
+        headers = getattr(response, "headers", None)
+        raw_date = headers.get("Date") if headers is not None else None
+        if not raw_date:
+            return
+        try:
+            server_dt = parsedate_to_datetime(raw_date)
+        except (TypeError, ValueError):
+            return
+        if server_dt.tzinfo is None:
+            server_dt = server_dt.replace(tzinfo=UTC)
+        with self._lock:
+            self._anchor = (server_dt.astimezone(UTC), time.monotonic())
+
+    def now(self) -> datetime:
+        with self._lock:
+            anchor = self._anchor
+        if anchor is None:
+            return datetime.now(UTC)
+        server_dt, mono = anchor
+        return server_dt + timedelta(seconds=time.monotonic() - mono)
+
+
+def _default_now() -> datetime:
+    return datetime.now(UTC)
+
+
 @dataclass(frozen=True)
 class Repo:
     bucket: BucketLike
     prefix: str
+    now: Callable[[], datetime] = field(default=_default_now, compare=False, repr=False)
 
     @classmethod
     def from_uri(cls, uri: str) -> "Repo":
         bucket, prefix = parse_uri(uri)
-        return cls(bucket=storage.Client().bucket(bucket), prefix=prefix)
+        client = storage.Client()
+        clock = _ServerClock()
+        clock.attach(client)
+        return cls(bucket=client.bucket(bucket), prefix=prefix, now=clock.now)
 
     def key(self, *parts: str) -> str:
         return "/".join(p for p in (self.prefix, *parts) if p)
@@ -188,6 +238,24 @@ class CompactResult:
     reason: str | None = None
 
 
+def is_valid_bucket_name(bucket: str) -> bool:
+    """Validate a bucket name against Google Cloud Storage bucket naming requirements."""
+    if not _BUCKET_RE.fullmatch(bucket):
+        return False
+    max_len = 222 if "." in bucket else 63
+    if not (3 <= len(bucket) <= max_len):
+        return False
+    if "." in bucket and any(not (1 <= len(part) <= 63) for part in bucket.split(".")):
+        return False
+    if bucket.startswith("goog") or "google" in bucket:
+        return False
+    try:
+        ipaddress.IPv4Address(bucket)
+    except ValueError:
+        return True
+    return False
+
+
 def parse_uri(uri: str) -> tuple[str, str]:
     if not uri or any(ord(c) < 0x20 or ord(c) == 0x7F or c.isspace() or c in "\"'" for c in uri):
         raise ValueError(f"invalid GCS URI: {uri!r}")
@@ -195,7 +263,7 @@ def parse_uri(uri: str) -> tuple[str, str]:
     if not match:
         raise ValueError(f"invalid GCS URI: {uri}")
     bucket, prefix = match.group(1), match.group(2) or ""
-    if bucket in {".", ".."} or ".." in bucket:
+    if not is_valid_bucket_name(bucket):
         raise ValueError(f"invalid GCS bucket in URI: {uri}")
     if prefix and any(part in {"", ".", ".."} for part in prefix.split("/")):
         raise ValueError(f"invalid GCS prefix in URI: {uri}")
@@ -238,23 +306,28 @@ def _parse_bundle(repo: Repo, blob: BlobLike) -> Bundle | None:
     )
 
 
-def _age(created: datetime) -> float:
-    # time_created is assigned by GCS, so only the local clock can skew this, not the lock holder's clock
-    return (datetime.now(UTC) - created).total_seconds()
+def _age(repo: Repo, created: datetime) -> float:
+    # Both server clock (from GCS HTTP Date headers) and time_created originate from GCS,
+    # eliminating client clock skew when evaluating lock staleness.
+    return (repo.now() - created).total_seconds()
 
 
-def _parse_lock_info(blob: BlobLike) -> LockInfo | None:
+def _parse_lock_info(repo: Repo, blob: BlobLike) -> LockInfo | None:
     """Read lock metadata; returns None if the lock vanished mid-read (avoids ghost LockInfo)."""
     if not blob.name or blob.generation is None or blob.time_created is None:
         return None
-    try:
-        payload = json.loads(blob.download_as_text())
-        host = payload.get("host", "unknown") if isinstance(payload, dict) else "unknown"
-    except gcs_exceptions.NotFound:
-        return None
-    except ValueError:
+    if blob.size == 0:
         host = "unknown"
-    return LockInfo(key=blob.name, generation=blob.generation, age=_age(blob.time_created), host=host)
+    else:
+        try:
+            raw = blob.download_as_bytes(start=0, end=MAX_METADATA_BYTES - 1)
+            payload = json.loads(raw.decode("utf-8"))
+            host = payload.get("host", "unknown") if isinstance(payload, dict) else "unknown"
+        except gcs_exceptions.NotFound:
+            return None
+        except (gcs_exceptions.RequestRangeNotSatisfiable, ValueError, UnicodeDecodeError):
+            host = "unknown"
+    return LockInfo(key=blob.name, generation=blob.generation, age=_age(repo, blob.time_created), host=host)
 
 
 def snapshot_repo(repo: Repo) -> RepoSnapshot:
@@ -270,7 +343,7 @@ def snapshot_repo(repo: Repo) -> RepoSnapshot:
         if filename == PROTECTED_NAME and is_valid_ref(ref):
             protected.add(ref)
         elif filename == LOCK_NAME and is_valid_ref(ref):
-            if (info := _parse_lock_info(blob)) is not None:
+            if (info := _parse_lock_info(repo, blob)) is not None:
                 locks.append(info)
         elif (bundle := _parse_bundle(repo, blob)) is not None:
             bundles.setdefault(bundle.ref, []).append(bundle)
@@ -297,9 +370,12 @@ def list_refs(repo: Repo) -> dict[str, str]:
 
 def get_head(repo: Repo) -> str | None:
     try:
-        return repo.bucket.blob(repo.key("HEAD")).download_as_text().strip()
+        raw = repo.bucket.blob(repo.key("HEAD")).download_as_bytes(start=0, end=MAX_METADATA_BYTES - 1)
     except gcs_exceptions.NotFound:
         return None
+    except gcs_exceptions.RequestRangeNotSatisfiable:
+        return ""
+    return raw.decode("utf-8", errors="replace").strip()
 
 
 def set_head(repo: Repo, ref: str) -> None:
@@ -356,16 +432,23 @@ def delete_blobs(repo: Repo, keys: Sequence[str]) -> None:
             pass
 
 
-def read_bundle_header(repo: Repo, key: str) -> tuple[list[str], list[str]]:
-    """Read (prerequisite shas, ref shas) from a bundle's header using an 8 KB range read.
+def _has_header_terminator(chunk: bytes) -> bool:
+    return b"\n\n" in chunk or b"\r\n\r\n" in chunk
 
-    Only falls back to a full object read if the blank header-terminator line is not present in
-    the initial chunk (e.g. a bundle listing hundreds of refs).
+
+def read_bundle_header(repo: Repo, key: str) -> tuple[list[str], list[str]]:
+    """Read (prerequisite shas, ref shas) from a bundle's header using bounded range reads.
+
+    Starts with an 8 KB range read and only expands up to MAX_HEADER_BYTES if the blank
+    header-terminator line is not present in the initial chunk (e.g. a bundle listing hundreds
+    of refs). Raises ValueError if no header terminator is found within MAX_HEADER_BYTES.
     """
     blob = repo.bucket.blob(key)
     chunk = blob.download_as_bytes(start=0, end=HEADER_CHUNK_BYTES - 1)
-    if len(chunk) >= HEADER_CHUNK_BYTES and b"\n\n" not in chunk and b"\r\n\r\n" not in chunk:
-        chunk = blob.download_as_bytes()
+    if len(chunk) >= HEADER_CHUNK_BYTES and not _has_header_terminator(chunk):
+        chunk = blob.download_as_bytes(start=0, end=MAX_HEADER_BYTES - 1)
+        if len(chunk) >= MAX_HEADER_BYTES and not _has_header_terminator(chunk):
+            raise ValueError(f"bundle header exceeds {MAX_HEADER_BYTES} bytes without terminator")
     return parse_bundle_header(chunk)
 
 
@@ -413,7 +496,7 @@ def acquire_lock(repo: Repo, ref: str, ttl: int) -> Lock | None:
         return None
     if blob.time_created is None:
         return None
-    age = _age(blob.time_created)
+    age = _age(repo, blob.time_created)
     if age <= ttl:
         logger.debug("lock %s is fresh (%.0fs)", key, age)
         return None
@@ -466,7 +549,7 @@ def list_locks(repo: Repo) -> list[LockInfo]:
     for blob in repo.bucket.list_blobs(prefix=repo.key("refs/")):
         if not blob.name or not blob.name.endswith("/" + LOCK_NAME):
             continue
-        if (info := _parse_lock_info(blob)) is not None:
+        if (info := _parse_lock_info(repo, blob)) is not None:
             locks.append(info)
     return locks
 
@@ -494,7 +577,7 @@ def unprotect_ref(repo: Repo, ref: str) -> None:
 def _check_bundle_header(repo: Repo, bundle: Bundle) -> str | None:
     try:
         prereqs, ref_shas = read_bundle_header(repo, bundle.key)
-    except gcs_exceptions.GoogleAPIError as ex:
+    except (gcs_exceptions.GoogleAPIError, ValueError) as ex:
         return f"unreadable ({ex})"
     return header_mismatch(bundle, prereqs, ref_shas)
 

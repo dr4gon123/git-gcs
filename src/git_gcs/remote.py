@@ -188,7 +188,8 @@ def push_refspec(
     force = refspec.startswith("+")
     src, sep, dst = refspec.removeprefix("+").partition(":")
     if not sep or not gcs.is_valid_ref(dst):
-        return f"error {dst or refspec} invalid refspec"
+        target = to_one_line(dst or refspec) if (dst or refspec) else ""
+        return f"error {target} invalid refspec"
 
     try:
         if src:
