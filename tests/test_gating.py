@@ -1,5 +1,3 @@
-# pyright: basic
-
 from conftest import integration_target
 
 

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 from conftest import age_object, plant
 from google.api_core import exceptions as gcs_exceptions
+from google.auth.exceptions import GoogleAuthError
 
 from git_gcs import chain, gcs
 
@@ -266,7 +267,7 @@ def test_list_ref_bundles_ignores_nested_ref(repo):
     repo.bucket.blob(f"my-repo/refs/heads/foo/{SHA_A}-{SHA_C}.bundle").upload_from_string("")
     repo.bucket.blob(f"my-repo/refs/heads/foo/bar/{SHA_B}.bundle").upload_from_string("")
 
-    gcs.delete_ref(repo, "refs/heads/foo")
+    gcs.delete_ref_guarded(repo, "refs/heads/foo", lock_ttl=60)
 
     assert gcs.list_refs(repo) == {"refs/heads/foo/bar": SHA_B}
 
@@ -277,7 +278,7 @@ def test_delete_ref_removes_full_and_delta_bundles(repo):
     plant(repo, ref, SHA_B, base=SHA_A)
     plant(repo, ref, SHA_C, base=SHA_B)
 
-    gcs.delete_ref(repo, ref)
+    gcs.delete_ref_guarded(repo, ref, lock_ttl=60)
 
     assert gcs.list_all_bundles(repo) == {}
 
@@ -328,7 +329,7 @@ def test_release_keeps_foreign_lock(repo):
 def test_ref_lock_releases(repo):
     with gcs.ref_lock(repo, "refs/heads/main", ttl=60):
         assert gcs.acquire_lock(repo, "refs/heads/main", ttl=60) is None
-    assert repo.bucket.objects == {}
+    assert repo.bucket.keys() == []
 
 
 def test_read_bundle_header_uses_range_read_and_falls_back_on_large_header(repo):
@@ -336,41 +337,70 @@ def test_read_bundle_header_uses_range_read_and_falls_back_on_large_header(repo)
     small_key = repo.key("refs/heads/main", f"{SHA_A}.bundle")
     large_pack = f"# v2 git bundle\n{SHA_A} refs/heads/main\n\nPACK".encode() + b"x" * 20_000
     repo.bucket.blob(small_key).upload_from_string(large_pack)
+    repo.bucket.clear_records()
     assert gcs.read_bundle_header(repo, small_key) == ([], [SHA_A])
+    assert repo.bucket.range_reads == [(small_key, 0, gcs.HEADER_CHUNK_BYTES - 1)]
+    assert repo.bucket.downloads == []
 
-    # Header > 8 KB (many refs before blank line): falls back to full read and still parses tip
+    # Header > 8 KB (many refs before blank line): falls back to MAX_HEADER_BYTES range read
     big_header_key = repo.key("refs/heads/other", f"{SHA_B}.bundle")
     padding_lines = "".join(f"{SHA_A} refs/tags/t{i:04d}\n" for i in range(200))
     big_body = f"# v2 git bundle\n{padding_lines}{SHA_B} refs/heads/other\n\nPACK".encode()
     assert len(big_body) > gcs.HEADER_CHUNK_BYTES
     repo.bucket.blob(big_header_key).upload_from_string(big_body)
+    repo.bucket.clear_records()
     prereqs, ref_shas = gcs.read_bundle_header(repo, big_header_key)
     assert prereqs == []
     assert SHA_B in ref_shas
+    assert repo.bucket.range_reads == [
+        (big_header_key, 0, gcs.HEADER_CHUNK_BYTES - 1),
+        (big_header_key, 0, gcs.MAX_HEADER_BYTES - 1),
+    ]
+    assert repo.bucket.downloads == []
 
     # Unterminated header exceeding MAX_HEADER_BYTES is rejected instead of downloading whole object
     huge_key = repo.key("refs/heads/huge", f"{SHA_C}.bundle")
     repo.bucket.blob(huge_key).upload_from_string(b"x" * (gcs.MAX_HEADER_BYTES + 1024))
+    repo.bucket.clear_records()
     with pytest.raises(ValueError, match="exceeds"):
         gcs.read_bundle_header(repo, huge_key)
+    assert repo.bucket.range_reads == [
+        (huge_key, 0, gcs.HEADER_CHUNK_BYTES - 1),
+        (huge_key, 0, gcs.MAX_HEADER_BYTES - 1),
+    ]
+    assert repo.bucket.downloads == []
     bad = gcs.deep_check_bundles(repo, gcs.list_ref_bundles(repo, "refs/heads/huge"))
     assert huge_key in bad
     assert "unreadable" in bad[huge_key]
 
 
+def test_read_bundle_header_empty_blob_raises_value_error(repo):
+    empty_key = repo.key("refs/heads/main", f"{SHA_A}.bundle")
+    repo.bucket.blob(empty_key).upload_from_string(b"")
+    with pytest.raises(ValueError, match="bundle is empty"):
+        gcs.read_bundle_header(repo, empty_key)
+
+
 def test_metadata_reads_are_bounded(repo):
     # Oversized HEAD only reads up to MAX_METADATA_BYTES
-    repo.bucket.blob(repo.key("HEAD")).upload_from_string("a" * (gcs.MAX_METADATA_BYTES * 3))
+    head_key = repo.key("HEAD")
+    repo.bucket.blob(head_key).upload_from_string("a" * (gcs.MAX_METADATA_BYTES * 3))
+    repo.bucket.clear_records()
     head = gcs.get_head(repo)
     assert head is not None
     assert len(head) == gcs.MAX_METADATA_BYTES
+    assert repo.bucket.range_reads == [(head_key, 0, gcs.MAX_METADATA_BYTES - 1)]
+    assert repo.bucket.downloads == []
 
     # Oversized LOCK.lock falls back to host="unknown" without reading the whole object
     lock_key = repo.key("refs/heads/main", gcs.LOCK_NAME)
     repo.bucket.blob(lock_key).upload_from_string('{"host":"' + "h" * (gcs.MAX_METADATA_BYTES * 2) + '"}')
-    locks = gcs.list_locks(repo)
+    repo.bucket.clear_records()
+    locks = gcs.snapshot_repo(repo).locks
     assert len(locks) == 1
     assert locks[0].host == "unknown"
+    assert repo.bucket.range_reads == [(lock_key, 0, gcs.MAX_METADATA_BYTES - 1)]
+    assert repo.bucket.downloads == []
 
 
 def test_snapshot_repo_collects_bundles_protected_and_locks_in_one_pass(repo):
@@ -385,17 +415,123 @@ def test_snapshot_repo_collects_bundles_protected_and_locks_in_one_pass(repo):
     assert len(snap.locks) == 1
 
 
-def test_release_lock_swallows_transient_api_error(repo, monkeypatch, caplog):
+def test_release_lock_swallows_transient_api_error(repo, caplog):
     lock = gcs.acquire_lock(repo, "refs/heads/main", ttl=60)
     assert lock is not None
 
-    def fail_delete(self, *, if_generation_match=None):
+    def fail_delete(key):
         raise gcs_exceptions.ServiceUnavailable("transient 503")
 
-    monkeypatch.setattr(type(repo.bucket.blob(lock.key)), "delete", fail_delete)
+    repo.bucket.on_delete = fail_delete
 
     gcs.release_lock(repo, lock)  # must not raise
     assert "failed to release lock" in caplog.text
+
+
+def test_delete_lock_propagates_storage_error(repo):
+    lock = gcs.acquire_lock(repo, "refs/heads/main", ttl=60)
+    assert lock is not None
+    info = gcs.snapshot_repo(repo).locks[0]
+
+    def fail_delete(key):
+        raise gcs_exceptions.ServiceUnavailable("transient 503")
+
+    repo.bucket.on_delete = fail_delete
+
+    with pytest.raises(gcs.StorageError, match="transient 503"):
+        gcs.delete_lock(repo, info)
+
+
+def test_ensure_head_is_create_only(repo):
+    gcs.ensure_head(repo, "refs/heads/main")
+    assert repo.bucket.read_bytes(repo.key("HEAD")) == b"refs/heads/main"
+
+    gcs.ensure_head(repo, "refs/heads/other")
+    assert repo.bucket.read_bytes(repo.key("HEAD")) == b"refs/heads/main"
+
+
+def test_clear_head_locked_refuses_when_lock_lost(repo):
+    ref = "refs/heads/main"
+    gcs.set_head(repo, ref)
+    first = gcs.acquire_lock(repo, ref, ttl=60)
+    assert first is not None
+    age_object(repo, first.key, 120)
+    second = gcs.acquire_lock(repo, ref, ttl=60)
+    assert second is not None
+
+    with pytest.raises(gcs.RefLockError):
+        gcs.clear_head_locked(repo, first, ref)
+    assert repo.bucket.has_key(repo.key("HEAD"))
+
+    gcs.clear_head_locked(repo, second, ref)
+    assert not repo.bucket.has_key(repo.key("HEAD"))
+
+
+def test_replace_bundles_locked_keeps_old_on_lock_loss(repo, tmp_path):
+    ref = "refs/heads/main"
+    old_key = plant(repo, ref, SHA_A)
+    lock = gcs.acquire_lock(repo, ref, ttl=60)
+    assert lock is not None
+    bundle_path = tmp_path / f"{SHA_B}.bundle"
+    bundle_path.write_bytes(b"bundle-data")
+
+    def steal_lock(key):
+        if key.endswith(f"{SHA_B}.bundle"):
+            age_object(repo, lock.key, 120)
+            assert gcs.acquire_lock(repo, ref, ttl=60) is not None
+
+    repo.bucket.on_upload = steal_lock
+
+    with pytest.raises(gcs.RefLockError):
+        gcs.replace_bundles_locked(repo, lock, ref, SHA_B, bundle_path, [old_key])
+    assert repo.bucket.has_key(old_key)
+    assert repo.bucket.has_key(repo.key(ref, f"{SHA_B}.bundle"))
+
+
+def test_download_blobs_translates_errors(repo, tmp_path):
+    target = tmp_path / "out.bundle"
+    missing_key = repo.key("refs/heads/main", f"{SHA_A}.bundle")
+    with pytest.raises(gcs.BlobNotFoundError) as exc_info:
+        gcs.download_blobs(repo, [(missing_key, target)])
+    assert exc_info.value.key == missing_key
+
+    existing_key = plant(repo, "refs/heads/main", SHA_B)
+
+    def fail_auth(key):
+        raise GoogleAuthError("bad creds")
+
+    repo.bucket.on_download = fail_auth
+    with pytest.raises(gcs.AuthError, match="bad creds"):
+        gcs.download_blobs(repo, [(existing_key, target)])
+
+    def fail_api(key):
+        raise gcs_exceptions.ServiceUnavailable("down")
+
+    repo.bucket.on_download = fail_api
+    with pytest.raises(gcs.StorageError, match="down"):
+        gcs.download_blobs(repo, [(existing_key, target)])
+
+
+def test_deep_check_bundles_uses_cache_and_checks_uncached(repo):
+    ref = "refs/heads/main"
+    good_key = repo.key(ref, f"{SHA_A}.bundle")
+    bad_key = repo.key(ref, f"{SHA_B}.bundle")
+    repo.bucket.blob(good_key).upload_from_string(f"# v2 git bundle\n{SHA_A} {ref}\n\nPACK".encode())
+    repo.bucket.blob(bad_key).upload_from_string(b"")
+    bundles = gcs.list_ref_bundles(repo, ref)
+
+    cache: dict[tuple[str, datetime], str | None] = {}
+    repo.bucket.clear_records()
+    bad = gcs.deep_check_bundles(repo, bundles, cached=cache)
+    assert bad_key in bad
+    assert good_key not in bad
+    assert len(cache) == 2
+    assert len(repo.bucket.range_reads) == 2
+
+    repo.bucket.clear_records()
+    bad_cached = gcs.deep_check_bundles(repo, bundles, cached=cache)
+    assert bad_cached == bad
+    assert repo.bucket.range_reads == []
 
 
 def test_delete_ref_guarded_enforces_protection_and_existence(repo):
@@ -431,12 +567,10 @@ def test_acquire_lock_uses_repo_server_clock_against_local_skew(repo):
 
     lock = gcs.acquire_lock(skewed_repo, "refs/heads/main", ttl=60)
     assert lock is not None
-    # Stamp the lock with server time (10 min behind local clock, but 0s old on server clock)
-    obj = repo.bucket.objects[lock.key]
-    obj.time_created = server_time
-    obj.updated = server_time
+    # Backdate lock to server time (10 min behind local clock, ~0s old on server clock)
+    repo.bucket.age_object(lock.key, 600)
 
     # Must NOT be considered stale even though local wall clock is 600s ahead
     assert gcs.acquire_lock(skewed_repo, "refs/heads/main", ttl=60) is None
-    locks = gcs.list_locks(skewed_repo)
+    locks = gcs.snapshot_repo(skewed_repo).locks
     assert len(locks) == 1 and locks[0].age == pytest.approx(0.0, abs=1.0)

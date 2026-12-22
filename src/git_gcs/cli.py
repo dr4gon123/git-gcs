@@ -2,9 +2,6 @@ import argparse
 import logging
 import sys
 
-from google.api_core import exceptions as gcs_exceptions
-from google.auth.exceptions import GoogleAuthError
-
 from git_gcs import chain, gcs
 from git_gcs.infra import ConfigLoadError, env_verbose, init_logging, resolve_lock_ttl
 from git_gcs.local_git import GitError, LocalGit
@@ -335,8 +332,7 @@ def main() -> None:
         ValueError,
         ConfigLoadError,
         gcs.RefLockError,
-        GoogleAuthError,
-        gcs_exceptions.GoogleAPIError,
+        gcs.StorageError,
         GitError,
         OSError,
     ) as ex:

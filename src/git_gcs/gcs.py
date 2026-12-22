@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Literal, Protocol
 
 from google.api_core import exceptions as gcs_exceptions
+from google.auth.exceptions import GoogleAuthError
 from google.cloud import storage
 
 from git_gcs import chain
@@ -56,13 +57,30 @@ class RefNotFoundError(Exception):
     pass
 
 
-class BlobDownloadError(Exception):
-    """Raised when downloading a specific blob key fails."""
+class StorageError(Exception):
+    """Raised when the underlying object store fails."""
 
-    def __init__(self, key: str, cause: gcs_exceptions.GoogleAPIError) -> None:
+
+class AuthError(StorageError):
+    """Raised when authenticating to the underlying object store fails."""
+
+
+class BlobNotFoundError(StorageError):
+    """Raised when downloading a specific blob key that does not exist."""
+
+    def __init__(self, key: str) -> None:
         self.key = key
-        self.cause = cause
-        super().__init__(f"failed to download {key}: {cause}")
+        super().__init__(f"blob not found: {key}")
+
+
+@contextmanager
+def _translate_errors() -> Iterator[None]:
+    try:
+        yield
+    except GoogleAuthError as ex:
+        raise AuthError(str(ex)) from ex
+    except gcs_exceptions.GoogleAPIError as ex:
+        raise StorageError(str(ex)) from ex
 
 
 class BlobLike(Protocol):
@@ -156,10 +174,11 @@ class Repo:
     @classmethod
     def from_uri(cls, uri: str) -> "Repo":
         bucket, prefix = parse_uri(uri)
-        client = storage.Client()
-        clock = _ServerClock()
-        clock.attach(client)
-        return cls(bucket=client.bucket(bucket), prefix=prefix, now=clock.now)
+        with _translate_errors():
+            client = storage.Client()
+            clock = _ServerClock()
+            clock.attach(client)
+            return cls(bucket=client.bucket(bucket), prefix=prefix, now=clock.now)
 
     def key(self, *parts: str) -> str:
         return "/".join(p for p in (self.prefix, *parts) if p)
@@ -173,10 +192,17 @@ class Lock:
 
 @dataclass(frozen=True)
 class LockInfo:
-    key: str
-    generation: int
+    lock: Lock
     age: float
     host: str
+
+    @property
+    def key(self) -> str:
+        return self.lock.key
+
+    @property
+    def generation(self) -> int:
+        return self.lock.generation
 
 
 @dataclass(frozen=True)
@@ -286,11 +312,26 @@ def _rel(repo: Repo, key: str) -> str:
     return key[len(repo.prefix) + 1 :] if repo.prefix else key
 
 
-def _parse_bundle(repo: Repo, blob: BlobLike) -> Bundle | None:
+def _iter_ref_entries(repo: Repo, prefix: str) -> Iterator[tuple[BlobLike, str, str]]:
+    with _translate_errors():
+        blobs = iter(repo.bucket.list_blobs(prefix=prefix))
+    while True:
+        with _translate_errors():
+            try:
+                blob = next(blobs)
+            except StopIteration:
+                return
+        if not blob.name:
+            continue
+        ref, _, filename = _rel(repo, blob.name).rpartition("/")
+        if is_valid_ref(ref):
+            yield blob, ref, filename
+
+
+def _bundle_from_entry(ref: str, filename: str, blob: BlobLike) -> Bundle | None:
     if not blob.name or blob.updated is None:
         return None
-    ref, _, filename = _rel(repo, blob.name).rpartition("/")
-    match = BUNDLE_KEY_RE.fullmatch(filename) if is_valid_ref(ref) else None
+    match = BUNDLE_KEY_RE.fullmatch(filename)
     if not match:
         return None
     base = match.group(1) if match.group(2) else None
@@ -318,15 +359,24 @@ def _parse_lock_info(repo: Repo, blob: BlobLike) -> LockInfo | None:
     if blob.size == 0:
         host = "unknown"
     else:
-        try:
-            raw = blob.download_as_bytes(start=0, end=MAX_METADATA_BYTES - 1)
-            payload = json.loads(raw.decode("utf-8"))
-            host = payload.get("host", "unknown") if isinstance(payload, dict) else "unknown"
-        except gcs_exceptions.NotFound:
-            return None
-        except (gcs_exceptions.RequestRangeNotSatisfiable, ValueError, UnicodeDecodeError):
-            host = "unknown"
-    return LockInfo(key=blob.name, generation=blob.generation, age=_age(repo, blob.time_created), host=host)
+        with _translate_errors():
+            try:
+                raw = blob.download_as_bytes(start=0, end=MAX_METADATA_BYTES - 1)
+            except gcs_exceptions.NotFound:
+                return None
+            except gcs_exceptions.RequestRangeNotSatisfiable:
+                host = "unknown"
+            else:
+                try:
+                    payload = json.loads(raw.decode("utf-8"))
+                    host = payload.get("host", "unknown") if isinstance(payload, dict) else "unknown"
+                except (ValueError, UnicodeDecodeError):
+                    host = "unknown"
+    return LockInfo(
+        lock=Lock(key=blob.name, generation=blob.generation),
+        age=_age(repo, blob.time_created),
+        host=host,
+    )
 
 
 def snapshot_repo(repo: Repo) -> RepoSnapshot:
@@ -334,35 +384,32 @@ def snapshot_repo(repo: Repo) -> RepoSnapshot:
     bundles: dict[str, list[Bundle]] = {}
     protected: set[str] = set()
     locks: list[LockInfo] = []
-    for blob in repo.bucket.list_blobs(prefix=repo.key("refs/")):
-        if not blob.name:
-            continue
-        rel = _rel(repo, blob.name)
-        ref, _, filename = rel.rpartition("/")
-        if not is_valid_ref(ref):
-            continue
+    for blob, ref, filename in _iter_ref_entries(repo, repo.key("refs/")):
         if filename == PROTECTED_NAME:
             protected.add(ref)
         elif filename == LOCK_NAME:
             if (info := _parse_lock_info(repo, blob)) is not None:
                 locks.append(info)
-        elif (bundle := _parse_bundle(repo, blob)) is not None:
+        elif (bundle := _bundle_from_entry(ref, filename, blob)) is not None:
             bundles.setdefault(bundle.ref, []).append(bundle)
     return RepoSnapshot(bundles=bundles, protected=protected, locks=locks)
 
 
 def list_all_bundles(repo: Repo) -> dict[str, list[Bundle]]:
     bundles: dict[str, list[Bundle]] = {}
-    for blob in repo.bucket.list_blobs(prefix=repo.key("refs/")):
-        if (bundle := _parse_bundle(repo, blob)) is not None:
+    for blob, ref, filename in _iter_ref_entries(repo, repo.key("refs/")):
+        if (bundle := _bundle_from_entry(ref, filename, blob)) is not None:
             bundles.setdefault(bundle.ref, []).append(bundle)
     return bundles
 
 
 def list_ref_bundles(repo: Repo, ref: str) -> list[Bundle]:
     # The listing prefix also matches nested refs (refs/heads/foo/bar for refs/heads/foo), keep only our own.
-    blobs = repo.bucket.list_blobs(prefix=repo.key(ref) + "/")
-    return [b for blob in blobs if (b := _parse_bundle(repo, blob)) is not None and b.ref == ref]
+    return [
+        bundle
+        for blob, entry_ref, filename in _iter_ref_entries(repo, repo.key(ref) + "/")
+        if entry_ref == ref and (bundle := _bundle_from_entry(entry_ref, filename, blob)) is not None
+    ]
 
 
 def list_refs(repo: Repo) -> dict[str, str]:
@@ -370,58 +417,88 @@ def list_refs(repo: Repo) -> dict[str, str]:
 
 
 def get_head(repo: Repo) -> str | None:
-    try:
-        raw = repo.bucket.blob(repo.key("HEAD")).download_as_bytes(start=0, end=MAX_METADATA_BYTES - 1)
-    except gcs_exceptions.NotFound:
-        return None
-    except gcs_exceptions.RequestRangeNotSatisfiable:
-        return ""
+    with _translate_errors():
+        try:
+            raw = repo.bucket.blob(repo.key("HEAD")).download_as_bytes(start=0, end=MAX_METADATA_BYTES - 1)
+        except gcs_exceptions.NotFound:
+            return None
+        except gcs_exceptions.RequestRangeNotSatisfiable:
+            return ""
     return raw.decode("utf-8", errors="replace").strip()
 
 
 def set_head(repo: Repo, ref: str) -> None:
-    repo.bucket.blob(repo.key("HEAD")).upload_from_string(ref, content_type="text/plain")
+    with _translate_errors():
+        repo.bucket.blob(repo.key("HEAD")).upload_from_string(ref, content_type="text/plain")
     logger.debug("set HEAD -> %s", ref)
+
+
+def ensure_head(repo: Repo, ref: str) -> None:
+    """Atomically create HEAD pointing to `ref` only if HEAD does not already exist."""
+    with _translate_errors():
+        try:
+            repo.bucket.blob(repo.key("HEAD")).upload_from_string(
+                ref, content_type="text/plain", if_generation_match=0
+            )
+        except gcs_exceptions.PreconditionFailed:
+            return
+    logger.debug("initialized HEAD -> %s", ref)
+
+
+def clear_head_locked(repo: Repo, lock: Lock, ref: str) -> None:
+    """Delete HEAD if it points to `ref`, guarding lock ownership and HEAD generation."""
+    if not holds_lock(repo, lock):
+        raise RefLockError(f"lock expired before clearing HEAD for {ref}")
+    blob = repo.bucket.blob(repo.key("HEAD"))
+    with _translate_errors():
+        try:
+            blob.reload()
+            if blob.generation is None:
+                return
+            raw = blob.download_as_bytes(start=0, end=MAX_METADATA_BYTES - 1)
+        except (gcs_exceptions.NotFound, gcs_exceptions.RequestRangeNotSatisfiable):
+            return
+        if raw.decode("utf-8", errors="replace").strip() != ref:
+            return
+        try:
+            blob.delete(if_generation_match=blob.generation)
+        except (gcs_exceptions.NotFound, gcs_exceptions.PreconditionFailed):
+            return
+    logger.debug("cleared HEAD (was %s)", ref)
 
 
 def upload_bundle(repo: Repo, ref: str, sha: str, local_path: Path, base: str | None = None) -> str:
     key = repo.key(ref, f"{base}-{sha}.bundle" if base else f"{sha}.bundle")
-    repo.bucket.blob(key).upload_from_filename(str(local_path))
+    with _translate_errors():
+        repo.bucket.blob(key).upload_from_filename(str(local_path))
     logger.debug("uploaded bundle %s", key)
     return key
 
 
 def download_blob(repo: Repo, key: str, local_path: Path) -> None:
     """Download by exact key — delta links carry their base in the key (<base>-<tip>.bundle)."""
-    repo.bucket.blob(key).download_to_filename(str(local_path))
+    with _translate_errors():
+        try:
+            repo.bucket.blob(key).download_to_filename(str(local_path))
+        except gcs_exceptions.NotFound as ex:
+            raise BlobNotFoundError(key) from ex
     logger.debug("downloaded %s", key)
 
 
-def _run_bounded[T](fn: Callable[[T], None], items: Sequence[T]) -> None:
+def _run_bounded[T, R](fn: Callable[[T], R], items: Sequence[T]) -> list[R]:
     if len(items) <= 1:
-        for item in items:
-            fn(item)
-        return
+        return [fn(item) for item in items]
     with ThreadPoolExecutor(max_workers=min(_MAX_WORKERS, len(items))) as pool:
-        for _ in pool.map(fn, items):
-            pass
+        return list(pool.map(fn, items))
 
 
 def download_blobs(repo: Repo, items: Sequence[tuple[str, Path]]) -> None:
     """Download `(key, local_path)` pairs using a bounded thread pool when multiple blobs are needed."""
-
-    def _one(item: tuple[str, Path]) -> None:
-        key, path = item
-        try:
-            download_blob(repo, key, path)
-        except gcs_exceptions.GoogleAPIError as ex:
-            raise BlobDownloadError(key, ex) from ex
-
-    _run_bounded(_one, items)
+    _run_bounded(lambda item: download_blob(repo, item[0], item[1]), items)
 
 
 def delete_blob(repo: Repo, key: str) -> None:
-    with suppress(gcs_exceptions.NotFound):
+    with _translate_errors(), suppress(gcs_exceptions.NotFound):
         repo.bucket.blob(key).delete()
     logger.debug("deleted %s", key)
 
@@ -429,6 +506,33 @@ def delete_blob(repo: Repo, key: str) -> None:
 def delete_blobs(repo: Repo, keys: Sequence[str]) -> None:
     """Delete multiple blob keys using a bounded thread pool."""
     _run_bounded(lambda k: delete_blob(repo, k), keys)
+
+
+def delete_blobs_locked(repo: Repo, lock: Lock, keys: Sequence[str]) -> None:
+    """Delete `keys` only if `lock` is still held."""
+    if not keys:
+        return
+    if not holds_lock(repo, lock):
+        raise RefLockError(f"lock expired before deleting blobs under {lock.key}")
+    delete_blobs(repo, keys)
+
+
+def replace_bundles_locked(
+    repo: Repo,
+    lock: Lock,
+    ref: str,
+    sha: str,
+    local_path: Path,
+    old_keys: Sequence[str],
+    *,
+    base: str | None = None,
+) -> str:
+    """Upload a bundle and delete superseded keys only if `lock` is still held."""
+    new_key = upload_bundle(repo, ref, sha, local_path, base=base)
+    if not holds_lock(repo, lock):
+        raise RefLockError(f"lock expired during upload of {ref}, keeping old bundles")
+    delete_blobs(repo, [k for k in old_keys if k != new_key])
+    return new_key
 
 
 def _has_header_terminator(chunk: bytes) -> bool:
@@ -440,22 +544,20 @@ def read_bundle_header(repo: Repo, key: str) -> tuple[list[str], list[str]]:
 
     Starts with an 8 KB range read and only expands up to MAX_HEADER_BYTES if the blank
     header-terminator line is not present in the initial chunk (e.g. a bundle listing hundreds
-    of refs). Raises ValueError if no header terminator is found within MAX_HEADER_BYTES.
+    of refs). Raises ValueError if the bundle is empty or if no header terminator is found
+    within MAX_HEADER_BYTES.
     """
     blob = repo.bucket.blob(key)
-    chunk = blob.download_as_bytes(start=0, end=HEADER_CHUNK_BYTES - 1)
-    if len(chunk) >= HEADER_CHUNK_BYTES and not _has_header_terminator(chunk):
-        chunk = blob.download_as_bytes(start=0, end=MAX_HEADER_BYTES - 1)
-        if len(chunk) >= MAX_HEADER_BYTES and not _has_header_terminator(chunk):
-            raise ValueError(f"bundle header exceeds {MAX_HEADER_BYTES} bytes without terminator")
+    with _translate_errors():
+        try:
+            chunk = blob.download_as_bytes(start=0, end=HEADER_CHUNK_BYTES - 1)
+            if len(chunk) >= HEADER_CHUNK_BYTES and not _has_header_terminator(chunk):
+                chunk = blob.download_as_bytes(start=0, end=MAX_HEADER_BYTES - 1)
+        except gcs_exceptions.RequestRangeNotSatisfiable as ex:
+            raise ValueError("bundle is empty") from ex
+    if len(chunk) >= MAX_HEADER_BYTES and not _has_header_terminator(chunk):
+        raise ValueError(f"bundle header exceeds {MAX_HEADER_BYTES} bytes without terminator")
     return parse_bundle_header(chunk)
-
-
-def delete_ref(repo: Repo, ref: str) -> None:
-    delete_blobs(repo, [bundle.key for bundle in list_ref_bundles(repo, ref)])
-    if get_head(repo) == ref:
-        delete_blob(repo, repo.key("HEAD"))
-    logger.debug("deleted ref %s", ref)
 
 
 def delete_ref_guarded(repo: Repo, ref: str, lock_ttl: int, *, require_exists: bool = False) -> None:
@@ -466,11 +568,8 @@ def delete_ref_guarded(repo: Repo, ref: str, lock_ttl: int, *, require_exists: b
         bundles = list_ref_bundles(repo, ref)
         if require_exists and not bundles:
             raise RefNotFoundError(f"ref '{ref}' not found on remote")
-        if not holds_lock(repo, lock):
-            raise RefLockError(f"lock expired before deleting {ref}")
-        delete_blobs(repo, [b.key for b in bundles])
-        if get_head(repo) == ref:
-            delete_blob(repo, repo.key("HEAD"))
+        delete_blobs_locked(repo, lock, [b.key for b in bundles])
+        clear_head_locked(repo, lock, ref)
     logger.debug("deleted ref %s", ref)
 
 
@@ -488,48 +587,64 @@ def acquire_lock(repo: Repo, ref: str, ttl: int) -> Lock | None:
         {"pid": os.getpid(), "host": os.getenv("COMPUTERNAME", os.getenv("HOSTNAME", "unknown"))}
     )
 
-    try:
-        return _create_lock_blob(blob, key, payload)
-    except gcs_exceptions.PreconditionFailed:
-        pass
+    with _translate_errors():
+        try:
+            return _create_lock_blob(blob, key, payload)
+        except gcs_exceptions.PreconditionFailed:
+            pass
 
-    try:
-        blob.reload()
-    except gcs_exceptions.NotFound:
-        return None
-    if blob.time_created is None:
-        return None
-    age = _age(repo, blob.time_created)
-    if age <= ttl:
-        logger.debug("lock %s is fresh (%.0fs)", key, age)
-        return None
+        try:
+            blob.reload()
+        except gcs_exceptions.NotFound:
+            return None
+        if blob.time_created is None:
+            return None
+        age = _age(repo, blob.time_created)
+        if age <= ttl:
+            logger.debug("lock %s is fresh (%.0fs)", key, age)
+            return None
 
-    logger.debug("replacing stale lock %s (%.0fs)", key, age)
-    try:
-        blob.delete(if_generation_match=blob.generation)
-        return _create_lock_blob(blob, key, payload)
-    except (gcs_exceptions.PreconditionFailed, gcs_exceptions.NotFound):
-        logger.debug("another client acquired lock %s first", key)
-        return None
+        logger.debug("replacing stale lock %s (%.0fs)", key, age)
+        try:
+            blob.delete(if_generation_match=blob.generation)
+            return _create_lock_blob(blob, key, payload)
+        except (gcs_exceptions.PreconditionFailed, gcs_exceptions.NotFound):
+            logger.debug("another client acquired lock %s first", key)
+            return None
 
 
 def holds_lock(repo: Repo, lock: Lock) -> bool:
     blob = repo.bucket.blob(lock.key)
-    try:
-        blob.reload()
-    except gcs_exceptions.NotFound:
-        return False
+    with _translate_errors():
+        try:
+            blob.reload()
+        except gcs_exceptions.NotFound:
+            return False
     return blob.generation == lock.generation
+
+
+def _delete_lock_blob(repo: Repo, lock: Lock, *, swallow_api_errors: bool) -> bool:
+    with _translate_errors():
+        try:
+            repo.bucket.blob(lock.key).delete(if_generation_match=lock.generation)
+            return True
+        except (gcs_exceptions.NotFound, gcs_exceptions.PreconditionFailed):
+            if swallow_api_errors:
+                logger.warning("lock %s was lost before release", lock.key)
+            return False
+        except gcs_exceptions.GoogleAPIError as ex:
+            if not swallow_api_errors:
+                raise
+            logger.warning("failed to release lock %s: %s", lock.key, ex)
+            return False
 
 
 def release_lock(repo: Repo, lock: Lock) -> None:
     # If our lock expired and someone else took over, the generation check keeps us from deleting theirs.
-    # Swallow any GoogleAPIError so a transient unlock failure never masks the primary operation's outcome.
+    # Swallow any storage/auth error so a transient unlock failure never masks the primary operation's outcome.
     try:
-        repo.bucket.blob(lock.key).delete(if_generation_match=lock.generation)
-    except (gcs_exceptions.NotFound, gcs_exceptions.PreconditionFailed):
-        logger.warning("lock %s was lost before release", lock.key)
-    except gcs_exceptions.GoogleAPIError as ex:
+        _delete_lock_blob(repo, lock, swallow_api_errors=True)
+    except AuthError as ex:
         logger.warning("failed to release lock %s: %s", lock.key, ex)
 
 
@@ -544,30 +659,18 @@ def ref_lock(repo: Repo, ref: str, ttl: int) -> Iterator[Lock]:
         release_lock(repo, lock)
 
 
-def list_locks(repo: Repo) -> list[LockInfo]:
-    locks: list[LockInfo] = []
-    for blob in repo.bucket.list_blobs(prefix=repo.key("refs/")):
-        if not blob.name or not blob.name.endswith("/" + LOCK_NAME):
-            continue
-        if (info := _parse_lock_info(repo, blob)) is not None:
-            locks.append(info)
-    return locks
-
-
 def delete_lock(repo: Repo, lock: LockInfo) -> bool:
-    try:
-        repo.bucket.blob(lock.key).delete(if_generation_match=lock.generation)
-        return True
-    except (gcs_exceptions.NotFound, gcs_exceptions.PreconditionFailed):
-        return False
+    return _delete_lock_blob(repo, lock.lock, swallow_api_errors=False)
 
 
 def is_protected(repo: Repo, ref: str) -> bool:
-    return repo.bucket.blob(repo.key(ref, PROTECTED_NAME)).exists()
+    with _translate_errors():
+        return repo.bucket.blob(repo.key(ref, PROTECTED_NAME)).exists()
 
 
 def protect_ref(repo: Repo, ref: str) -> None:
-    repo.bucket.blob(repo.key(ref, PROTECTED_NAME)).upload_from_string("", content_type="text/plain")
+    with _translate_errors():
+        repo.bucket.blob(repo.key(ref, PROTECTED_NAME)).upload_from_string("", content_type="text/plain")
 
 
 def unprotect_ref(repo: Repo, ref: str) -> None:
@@ -577,16 +680,35 @@ def unprotect_ref(repo: Repo, ref: str) -> None:
 def _check_bundle_header(repo: Repo, bundle: Bundle) -> str | None:
     try:
         prereqs, ref_shas = read_bundle_header(repo, bundle.key)
-    except (gcs_exceptions.GoogleAPIError, ValueError) as ex:
+    except AuthError:
+        raise
+    except (StorageError, ValueError) as ex:
         return f"unreadable ({ex})"
     return header_mismatch(bundle, prereqs, ref_shas)
 
 
-def deep_check_bundles(repo: Repo, bundles: Sequence[Bundle]) -> dict[str, str]:
+def deep_check_bundles(
+    repo: Repo,
+    bundles: Sequence[Bundle],
+    *,
+    cached: dict[tuple[str, datetime], str | None] | None = None,
+) -> dict[str, str]:
     """Return key -> mismatch reason for every bundle whose header contradicts its key."""
     bad: dict[str, str] = {}
+    to_check: list[Bundle] = []
     for bundle in bundles:
-        if reason := _check_bundle_header(repo, bundle):
+        cache_key = (bundle.key, bundle.updated)
+        if cached is not None and cache_key in cached:
+            reason = cached[cache_key]
+            if reason is not None:
+                bad[bundle.key] = reason
+        else:
+            to_check.append(bundle)
+    results = _run_bounded(lambda bundle: _check_bundle_header(repo, bundle), to_check)
+    for bundle, reason in zip(to_check, results, strict=True):
+        if cached is not None:
+            cached[(bundle.key, bundle.updated)] = reason
+        if reason is not None:
             bad[bundle.key] = reason
     return bad
 

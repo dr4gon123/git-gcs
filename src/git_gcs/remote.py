@@ -15,9 +15,6 @@ import tempfile
 from pathlib import Path
 from typing import TextIO
 
-from google.api_core import exceptions as gcs_exceptions
-from google.auth.exceptions import GoogleAuthError
-
 from git_gcs import chain, gcs
 from git_gcs.chain import Bundle
 from git_gcs.infra import Config, ConfigLoadError, init_logging
@@ -88,7 +85,7 @@ def fetch_ref(
         key_to_sha = {link.key: link.sha for link, _ in staged}
         try:
             gcs.download_blobs(repo, [(link.key, path) for link, path in staged])
-        except gcs.BlobDownloadError as ex:
+        except gcs.BlobNotFoundError as ex:
             bad_sha = key_to_sha.get(ex.key, sha)
             raise FetchError(f"chain for {ref} is broken at {bad_sha}; run git-gcs doctor {uri}") from ex
 
@@ -225,7 +222,7 @@ def push_refspec(
     except (
         PushRejectedError,
         GitError,
-        gcs_exceptions.GoogleAPIError,
+        gcs.StorageError,
         OSError,
     ) as ex:
         logger.debug("push of %s failed", dst, exc_info=ex)
@@ -293,8 +290,7 @@ def main() -> None:
         ConfigLoadError,
         ValueError,
         FetchError,
-        GoogleAuthError,
-        gcs_exceptions.GoogleAPIError,
+        gcs.StorageError,
         GitError,
         OSError,
     ) as ex:

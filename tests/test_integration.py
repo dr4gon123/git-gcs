@@ -1,13 +1,11 @@
-# pyright: basic
-
 import os
 import subprocess
 import sys
 import uuid
 
 import pytest
-from conftest import commit, run_git
 from google.api_core import exceptions as gcs_exceptions
+from helpers import commit, run_git
 
 from git_gcs import chain, gcs
 
@@ -28,7 +26,7 @@ def uri(repo, bucket, git_env, monkeypatch) -> str:
 
 
 @pytest.fixture
-def work_dir(tmp_path, uri):
+def integration_work_dir(tmp_path, uri):
     path = tmp_path / "work"
     path.mkdir()
     run_git(path, "init", "-q", "-b", "main")
@@ -45,10 +43,10 @@ def _remote_refs(cwd) -> dict[str, str]:
     return {ref: sha for sha, ref in (line.split("\t") for line in lines) if ref != "HEAD"}
 
 
-def test_push_and_clone(work_dir, uri, tmp_path):
-    sha = commit(work_dir, "a")
-    run_git(work_dir, "tag", "v1")
-    run_git(work_dir, "push", "-q", "origin", "main", "v1")
+def test_push_and_clone(integration_work_dir, uri, tmp_path):
+    sha = commit(integration_work_dir, "a")
+    run_git(integration_work_dir, "tag", "v1")
+    run_git(integration_work_dir, "push", "-q", "origin", "main", "v1")
 
     run_git(tmp_path, "clone", "-q", uri, "clone")
 
@@ -58,8 +56,8 @@ def test_push_and_clone(work_dir, uri, tmp_path):
     assert run_git(clone, "rev-parse", "v1") == sha
 
 
-def test_push_and_clone_with_spaces_in_prefix(bucket, run_prefix, git_env, monkeypatch, tmp_path):
-    monkeypatch.setenv("PATH", f"{os.path.dirname(sys.executable)}{os.pathsep}{os.environ['PATH']}")
+@pytest.mark.usefixtures("uri")
+def test_push_and_clone_with_spaces_in_prefix(bucket, run_prefix, tmp_path):
     spaced_uri = f"gcs://{bucket.name}/{run_prefix}/MY CLIENT.git"
     work = tmp_path / "work"
     work.mkdir()
@@ -84,11 +82,11 @@ def test_push_and_clone_with_spaces_in_prefix(bucket, run_prefix, git_env, monke
     assert "All chains healthy." in res.stdout
 
 
-def test_incremental_push_then_clone(work_dir, uri, repo, tmp_path):
-    first = commit(work_dir, "a")
-    run_git(work_dir, "push", "-q", "origin", "main")
-    second = commit(work_dir, "b")
-    run_git(work_dir, "push", "-q", "origin", "main")
+def test_incremental_push_then_clone(integration_work_dir, uri, repo, tmp_path):
+    first = commit(integration_work_dir, "a")
+    run_git(integration_work_dir, "push", "-q", "origin", "main")
+    second = commit(integration_work_dir, "b")
+    run_git(integration_work_dir, "push", "-q", "origin", "main")
 
     # the second push appended a delta link instead of re-uploading the full history
     bundles = {b.sha: b for b in gcs.list_ref_bundles(repo, "refs/heads/main")}
@@ -101,75 +99,75 @@ def test_incremental_push_then_clone(work_dir, uri, repo, tmp_path):
     assert (clone / "b").read_text() == "b"
 
 
-def test_second_client_fetches_incrementally(work_dir, uri, tmp_path):
-    commit(work_dir, "a")
-    run_git(work_dir, "push", "-q", "origin", "main")
+def test_second_client_fetches_incrementally(integration_work_dir, uri, tmp_path):
+    commit(integration_work_dir, "a")
+    run_git(integration_work_dir, "push", "-q", "origin", "main")
     run_git(tmp_path, "clone", "-q", uri, "client")
     client = tmp_path / "client"
 
-    pushed = commit(work_dir, "b")  # pushed by another client while `client` stays behind
-    run_git(work_dir, "push", "-q", "origin", "main")
+    pushed = commit(integration_work_dir, "b")  # pushed by another client while `client` stays behind
+    run_git(integration_work_dir, "push", "-q", "origin", "main")
 
     run_git(client, "fetch", "-q", "origin")
     assert run_git(client, "rev-parse", "origin/main") == pushed
     assert run_git(client, "cat-file", "-t", pushed) == "commit"
 
 
-def test_push_bare_sha(work_dir):
-    sha = commit(work_dir, "a")
+def test_push_bare_sha(integration_work_dir):
+    sha = commit(integration_work_dir, "a")
 
-    run_git(work_dir, "push", "-q", "origin", f"{sha}:refs/heads/from-sha")
+    run_git(integration_work_dir, "push", "-q", "origin", f"{sha}:refs/heads/from-sha")
 
-    assert _remote_refs(work_dir) == {"refs/heads/from-sha": sha}
+    assert _remote_refs(integration_work_dir) == {"refs/heads/from-sha": sha}
 
 
-def test_non_fast_forward_needs_force(work_dir, uri, tmp_path):
-    commit(work_dir, "a")
-    run_git(work_dir, "push", "-q", "origin", "main")
+def test_non_fast_forward_needs_force(integration_work_dir, uri, tmp_path):
+    commit(integration_work_dir, "a")
+    run_git(integration_work_dir, "push", "-q", "origin", "main")
     run_git(tmp_path, "clone", "-q", uri, "other")
     other = tmp_path / "other"
 
-    pushed = commit(work_dir, "b")
-    run_git(work_dir, "push", "-q", "origin", "main")
+    pushed = commit(integration_work_dir, "b")
+    run_git(integration_work_dir, "push", "-q", "origin", "main")
     diverged = commit(other, "c")
 
     assert _git_status(other, "push", "origin", "main") != 0
-    assert _remote_refs(work_dir) == {"refs/heads/main": pushed}
+    assert _remote_refs(integration_work_dir) == {"refs/heads/main": pushed}
 
     run_git(other, "push", "-q", "--force", "origin", "main")
-    assert _remote_refs(work_dir) == {"refs/heads/main": diverged}
+    assert _remote_refs(integration_work_dir) == {"refs/heads/main": diverged}
 
 
-def test_delete_branch(work_dir):
-    commit(work_dir, "a")
-    run_git(work_dir, "push", "-q", "origin", "main", "main:feature")
+def test_delete_branch(integration_work_dir):
+    commit(integration_work_dir, "a")
+    run_git(integration_work_dir, "push", "-q", "origin", "main", "main:feature")
 
-    run_git(work_dir, "push", "-q", "origin", ":feature")
+    run_git(integration_work_dir, "push", "-q", "origin", ":feature")
 
-    assert list(_remote_refs(work_dir)) == ["refs/heads/main"]
+    assert list(_remote_refs(integration_work_dir)) == ["refs/heads/main"]
 
 
-def test_protected_branch(work_dir, uri):
-    sha = commit(work_dir, "a")
-    run_git(work_dir, "push", "-q", "origin", "main")
+def test_protected_branch(integration_work_dir, uri):
+    sha = commit(integration_work_dir, "a")
+    run_git(integration_work_dir, "push", "-q", "origin", "main")
     subprocess.run(["git-gcs", "protect", uri, "main"], check=True, capture_output=True)
-    run_git(work_dir, "commit", "-q", "--amend", "-m", "amended")
+    run_git(integration_work_dir, "commit", "-q", "--amend", "-m", "amended")
 
-    assert _git_status(work_dir, "push", "--force", "origin", "main") != 0
-    assert _git_status(work_dir, "push", "origin", ":main") != 0
-    assert _remote_refs(work_dir) == {"refs/heads/main": sha}
+    assert _git_status(integration_work_dir, "push", "--force", "origin", "main") != 0
+    assert _git_status(integration_work_dir, "push", "origin", ":main") != 0
+    assert _remote_refs(integration_work_dir) == {"refs/heads/main": sha}
 
 
-def test_compact_then_clone(work_dir, uri, repo, tmp_path):
-    commit(work_dir, "a")
-    run_git(work_dir, "push", "-q", "origin", "main")
-    commit(work_dir, "b")
-    run_git(work_dir, "push", "-q", "origin", "main")
+def test_compact_then_clone(integration_work_dir, uri, repo, tmp_path):
+    commit(integration_work_dir, "a")
+    run_git(integration_work_dir, "push", "-q", "origin", "main")
+    commit(integration_work_dir, "b")
+    run_git(integration_work_dir, "push", "-q", "origin", "main")
     run_git(tmp_path, "clone", "-q", uri, "early")  # a client stuck on the old head
-    third = commit(work_dir, "c")
-    run_git(work_dir, "push", "-q", "origin", "main")
+    third = commit(integration_work_dir, "c")
+    run_git(integration_work_dir, "push", "-q", "origin", "main")
 
-    subprocess.run(["git-gcs", "compact", uri], cwd=work_dir, check=True, capture_output=True)
+    subprocess.run(["git-gcs", "compact", uri], cwd=integration_work_dir, check=True, capture_output=True)
 
     # the chain collapsed to one full of the head: a fetching client can only download that full
     bundles = gcs.list_ref_bundles(repo, "refs/heads/main")
@@ -182,13 +180,13 @@ def test_compact_then_clone(work_dir, uri, repo, tmp_path):
     assert run_git(tmp_path / "early", "rev-parse", "origin/main") == third
 
 
-def test_clone_fanout_bounded_by_max_chain(work_dir, uri, repo, tmp_path, monkeypatch):
+def test_clone_fanout_bounded_by_max_chain(integration_work_dir, uri, repo, tmp_path, monkeypatch):
     # auto-compaction keeps the delta count under the threshold, bounding a fresh clone's
     # fan-out at GIT_REMOTE_GCS_MAX_CHAIN + 1 downloads per ref (spec §5)
     monkeypatch.setenv("GIT_REMOTE_GCS_MAX_CHAIN", "2")
-    shas = [commit(work_dir, n) for n in "abcd"]
+    shas = [commit(integration_work_dir, n) for n in "abcd"]
     for _sha in shas:
-        run_git(work_dir, "push", "-q", "origin", "main")
+        run_git(integration_work_dir, "push", "-q", "origin", "main")
 
     bundles = gcs.list_ref_bundles(repo, "refs/heads/main")
     chain_links = chain.bundle_chain(bundles, gcs.list_refs(repo)["refs/heads/main"])
@@ -199,42 +197,50 @@ def test_clone_fanout_bounded_by_max_chain(work_dir, uri, repo, tmp_path, monkey
     assert run_git(tmp_path / "clone", "rev-parse", "HEAD") == shas[-1]
 
 
-def test_doctor_repairs_manufactured_fork(work_dir, uri, repo, tmp_path):
-    commit(work_dir, "a")
-    run_git(work_dir, "push", "-q", "origin", "main")
-    commit(work_dir, "b")
-    run_git(work_dir, "push", "-q", "origin", "main")  # chain: full(a) + delta(a->b), head b
+def test_doctor_repairs_manufactured_fork(integration_work_dir, uri, repo, tmp_path):
+    commit(integration_work_dir, "a")
+    run_git(integration_work_dir, "push", "-q", "origin", "main")
+    commit(integration_work_dir, "b")
+    run_git(integration_work_dir, "push", "-q", "origin", "main")  # chain: full(a) + delta(a->b), head b
 
     # manufacture the crash-mid-delete fork: a full of an unrelated tip planted next to the chain
-    third = commit(work_dir, "c")
-    run_git(work_dir, "branch", "forkpoint", third)  # bundle create refuses bare SHAs
+    third = commit(integration_work_dir, "c")
+    run_git(integration_work_dir, "branch", "forkpoint", third)  # bundle create refuses bare SHAs
     fork_bundle = tmp_path / "fork.bundle"
-    run_git(work_dir, "bundle", "create", str(fork_bundle), "forkpoint")
+    run_git(integration_work_dir, "bundle", "create", str(fork_bundle), "forkpoint")
     repo.bucket.blob(repo.key("refs/heads/main", f"{third}.bundle")).upload_from_filename(str(fork_bundle))
     assert gcs.list_refs(repo) == {"refs/heads/main": third}  # pick_newest's winner is what clients see
 
     res = subprocess.run(
-        ["git-gcs", "doctor", uri, "--repair"], cwd=work_dir, capture_output=True, text=True, check=True
+        ["git-gcs", "doctor", uri, "--repair"],
+        cwd=integration_work_dir,
+        capture_output=True,
+        text=True,
+        check=True,
     )
     assert f"Kept fork winner {third[:12]}" in res.stdout
 
     bundles = gcs.list_ref_bundles(repo, "refs/heads/main")
     assert [(b.kind, b.sha) for b in bundles] == [("full", third)]  # one healthy minimal chain
-    run_git(work_dir, "branch", "-D", "forkpoint")
+    run_git(integration_work_dir, "branch", "-D", "forkpoint")
 
     run_git(tmp_path, "clone", "-q", uri, "clone")  # a second client fetches the winner
     assert run_git(tmp_path / "clone", "rev-parse", "HEAD") == third
     assert (tmp_path / "clone" / "c").read_text() == "c"
 
 
-def test_doctor_deep_checks_real_bundles(work_dir, uri, repo):
-    commit(work_dir, "a")
-    run_git(work_dir, "push", "-q", "origin", "main")
-    commit(work_dir, "b")
-    run_git(work_dir, "push", "-q", "origin", "main")  # real git-built full + delta
+def test_doctor_deep_checks_real_bundles(integration_work_dir, uri, repo):
+    commit(integration_work_dir, "a")
+    run_git(integration_work_dir, "push", "-q", "origin", "main")
+    commit(integration_work_dir, "b")
+    run_git(integration_work_dir, "push", "-q", "origin", "main")  # real git-built full + delta
 
     res = subprocess.run(
-        ["git-gcs", "doctor", uri, "--deep"], cwd=work_dir, capture_output=True, text=True, check=True
+        ["git-gcs", "doctor", uri, "--deep"],
+        cwd=integration_work_dir,
+        capture_output=True,
+        text=True,
+        check=True,
     )
     assert "All chains healthy." in res.stdout and "DEEP MISMATCH" not in res.stdout
 
@@ -242,13 +248,17 @@ def test_doctor_deep_checks_real_bundles(work_dir, uri, repo):
     repo.bucket.blob(delta.key).upload_from_string(b"corrupt")  # same key, garbage bytes
 
     res = subprocess.run(
-        ["git-gcs", "doctor", uri, "--deep"], cwd=work_dir, capture_output=True, text=True, check=True
+        ["git-gcs", "doctor", uri, "--deep"],
+        cwd=integration_work_dir,
+        capture_output=True,
+        text=True,
+        check=True,
     )
     assert delta.key in res.stdout and "DEEP MISMATCH" in res.stdout
 
     subprocess.run(
         ["git-gcs", "doctor", uri, "--deep", "--repair"],
-        cwd=work_dir,
+        cwd=integration_work_dir,
         capture_output=True,
         text=True,
         check=True,

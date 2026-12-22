@@ -4,7 +4,7 @@ import itertools
 import os
 import subprocess
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -69,12 +69,18 @@ class FakeBlob:
     def __init__(self, bucket: "FakeBucket", name: str, obj: FakeObject | None = None):
         self.bucket = bucket
         self.name = name
-        self.generation = obj.generation if obj else None
-        self.time_created = obj.time_created if obj else None
-        self.updated = obj.updated if obj else None
+        self.generation: int | None = None
+        self.time_created: datetime | None = None
+        self.updated: datetime | None = None
+        self._size: int | None = None
+        if obj is not None:
+            self._load(obj)
 
     def _load(self, obj: FakeObject) -> None:
-        self.generation, self.time_created, self.updated = obj.generation, obj.time_created, obj.updated
+        self.generation = obj.generation
+        self.time_created = obj.time_created
+        self.updated = obj.updated
+        self._size = len(obj.data)
 
     def _current(self) -> FakeObject:
         obj = self.bucket.objects.get(self.name)
@@ -89,32 +95,50 @@ class FakeBlob:
         obj = FakeObject(data.encode() if isinstance(data, str) else data)
         self.bucket.objects[self.name] = obj
         self._load(obj)
+        self.bucket.uploads.append(self.name)
+        if self.bucket.on_upload is not None:
+            self.bucket.on_upload(self.name)
 
     def upload_from_filename(self, filename):
         self.upload_from_string(Path(filename).read_bytes())
 
     def download_as_bytes(self, start: int | None = None, end: int | None = None) -> bytes:
+        is_range = start is not None or end is not None
+        if is_range:
+            self.bucket.range_reads.append((self.name, start, end))
+        else:
+            self.bucket.downloads.append(self.name)
+        if self.bucket.on_download is not None:
+            self.bucket.on_download(self.name)
         data = self._current().data
-        if start is None and end is None:
+        if not is_range:
             return data
         lo = start or 0
+        if len(data) == 0 or lo >= len(data):
+            raise gcs_exceptions.RequestRangeNotSatisfiable(self.name)
         hi = None if end is None else end + 1
         return data[lo:hi]
 
     @property
-    def size(self) -> int:
-        return len(self._current().data)
+    def size(self) -> int | None:
+        return self._size
 
     def download_to_filename(self, filename):
+        self.bucket.downloads.append(self.name)
+        if self.bucket.on_download is not None:
+            self.bucket.on_download(self.name)
         Path(filename).write_bytes(self._current().data)
 
     def delete(self, if_generation_match=None):
+        if self.bucket.on_delete is not None:
+            self.bucket.on_delete(self.name)
         current = self.bucket.objects.get(self.name)
         if current is None:
             raise gcs_exceptions.NotFound(self.name)
         if if_generation_match is not None and current.generation != if_generation_match:
             raise gcs_exceptions.PreconditionFailed(self.name)
         del self.bucket.objects[self.name]
+        self.bucket.deletes.append(self.name)
 
     def reload(self):
         obj = self.bucket.objects.get(self.name)
@@ -129,13 +153,46 @@ class FakeBlob:
 class FakeBucket:
     def __init__(self):
         self.objects: dict[str, FakeObject] = {}
+        self.range_reads: list[tuple[str, int | None, int | None]] = []
+        self.downloads: list[str] = []
+        self.uploads: list[str] = []
+        self.deletes: list[str] = []
+        self.list_calls: int = 0
+        self.on_upload: Callable[[str], None] | None = None
+        self.on_download: Callable[[str], None] | None = None
+        self.on_delete: Callable[[str], None] | None = None
+        self.on_list: Callable[[str | None], None] | None = None
 
     def blob(self, blob_name: str) -> FakeBlob:
         return FakeBlob(self, blob_name)
 
     def list_blobs(self, prefix: str | None = None) -> list[FakeBlob]:
+        self.list_calls += 1
+        if self.on_list is not None:
+            self.on_list(prefix)
         pref = prefix or ""
         return [FakeBlob(self, k, o) for k, o in sorted(self.objects.items()) if k.startswith(pref)]
+
+    def has_key(self, key: str) -> bool:
+        return key in self.objects
+
+    def keys(self, prefix: str = "") -> list[str]:
+        return [k for k in sorted(self.objects) if k.startswith(prefix)]
+
+    def read_bytes(self, key: str) -> bytes:
+        return self.objects[key].data
+
+    def age_object(self, key: str, seconds: float) -> None:
+        obj = self.objects[key]
+        obj.time_created -= timedelta(seconds=seconds)
+        obj.updated -= timedelta(seconds=seconds)
+
+    def clear_records(self) -> None:
+        self.range_reads.clear()
+        self.downloads.clear()
+        self.uploads.clear()
+        self.deletes.clear()
+        self.list_calls = 0
 
 
 @pytest.fixture
@@ -215,9 +272,7 @@ def make_bundle(work_dir, name, *revs):
 
 def age_object(repo, key, seconds):
     """Backdate an object so pick_newest / stale-lock logic sees it as older."""
-    obj = repo.bucket.objects[key]
-    obj.time_created -= timedelta(seconds=seconds)
-    obj.updated -= timedelta(seconds=seconds)
+    repo.bucket.age_object(key, seconds)
 
 
 def make_chain(work_dir, names):
