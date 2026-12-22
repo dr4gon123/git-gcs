@@ -248,9 +248,8 @@ def parse_bundle_header(raw: bytes) -> tuple[list[str], list[str]]:
         if not raw_line.strip() or raw_line.startswith(b"PACK"):
             break
         line = raw_line.decode("ascii", errors="ignore")
-        if line.startswith("-"):
-            if SHA_RE.fullmatch(line[1:41]):
-                prereqs.append(line[1:41])
+        if line.startswith("-") and SHA_RE.fullmatch(line[1:41]):
+            prereqs.append(line[1:41])
         elif SHA_RE.fullmatch(line[:40]):
             ref_shas.append(line[:40])
     return prereqs, ref_shas

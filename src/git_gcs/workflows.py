@@ -130,7 +130,7 @@ class NoHead:
 @dataclass(frozen=True)
 class ForkSkipped:
     ref: str
-    head_sha: str | None
+    head_sha: str
     heads_count: int
 
 
@@ -220,6 +220,66 @@ def fetch_batch(repo: gcs.Repo, local: LocalGit, items: Sequence[tuple[str, str]
         fetch_ref(repo, local, ref, sha, bundles.get(ref, []), uri)
 
 
+def _apply_push_under_lock(
+    repo: gcs.Repo,
+    local: LocalGit,
+    conf: Config,
+    dst: str,
+    sha: str,
+    *,
+    force: bool,
+    tmpdir: Path,
+    full: Path | None,
+    is_ancestor: chain.Callable[[str, str], bool],
+) -> None:
+    full_path = tmpdir / f"{sha}.bundle"
+    with gcs.ref_lock(repo, dst, conf.lock_ttl) as lock:
+        bundles = gcs.list_all_bundles(repo)
+        refs = chain.head_refs(bundles)
+        if force and gcs.is_protected(repo, dst):
+            raise PushRejectedError("branch is protected, force push not allowed")
+        if conflict := next((r for r in refs if gcs.is_nested(r, dst)), None):
+            raise PushRejectedError(f"conflicts with existing ref {conflict}")
+        dst_bundles = bundles.get(dst, [])
+        decision = chain.classify_push(
+            dst_bundles,
+            sha,
+            force=force,
+            max_chain=conf.max_chain,
+            is_ancestor=is_ancestor,
+        )
+        match decision:
+            case chain.PushNoop():
+                gcs.ensure_head(repo, dst)
+                return
+            case chain.PushRejectNonFF():
+                raise PushRejectedError("non-fast-forward update, use --force to override")
+            case chain.PushFull():
+                bundle_path = full if full is not None else local.create_full_bundle(sha, full_path)
+                gcs.replace_bundles_locked(
+                    repo,
+                    lock,
+                    dst,
+                    sha,
+                    bundle_path,
+                    [b.key for b in dst_bundles],
+                    ttl=conf.lock_ttl,
+                )
+            case chain.PushDelta(head=head):
+                delta = local.create_delta_bundle(head, sha, tmpdir / f"{head}-{sha}.bundle")
+                gcs.replace_bundles_locked(
+                    repo,
+                    lock,
+                    dst,
+                    sha,
+                    delta,
+                    (),
+                    base=head,
+                    ttl=conf.lock_ttl,
+                )
+        gcs.ensure_head(repo, dst)
+
+
 def push_ref(
     repo: gcs.Repo,
     local: LocalGit,
@@ -242,7 +302,6 @@ def push_ref(
 
     with tempfile.TemporaryDirectory() as tmpdir_name:
         tmpdir = Path(tmpdir_name)
-        full_path = tmpdir / f"{sha}.bundle"
         pre_bundles = gcs.list_ref_bundles(repo, dst)
         pre_decision = chain.classify_push(
             pre_bundles,
@@ -253,54 +312,18 @@ def push_ref(
         )
         full: Path | None = None
         if isinstance(pre_decision, chain.PushFull) and not (force and gcs.is_protected(repo, dst)):
-            full = local.create_full_bundle(sha, full_path)
-
-        with gcs.ref_lock(repo, dst, conf.lock_ttl) as lock:
-            bundles = gcs.list_all_bundles(repo)
-            refs = chain.head_refs(bundles)
-            if force and gcs.is_protected(repo, dst):
-                raise PushRejectedError("branch is protected, force push not allowed")
-            if conflict := next((r for r in refs if gcs.is_nested(r, dst)), None):
-                raise PushRejectedError(f"conflicts with existing ref {conflict}")
-            dst_bundles = bundles.get(dst, [])
-            decision = chain.classify_push(
-                dst_bundles,
-                sha,
-                force=force,
-                max_chain=conf.max_chain,
-                is_ancestor=_is_ancestor,
-            )
-            match decision:
-                case chain.PushNoop():
-                    gcs.ensure_head(repo, dst)
-                    return
-                case chain.PushRejectNonFF():
-                    raise PushRejectedError("non-fast-forward update, use --force to override")
-                case chain.PushFull():
-                    if full is None:
-                        full = local.create_full_bundle(sha, full_path)
-                    gcs.replace_bundles_locked(
-                        repo,
-                        lock,
-                        dst,
-                        sha,
-                        full,
-                        [b.key for b in dst_bundles],
-                        ttl=conf.lock_ttl,
-                    )
-                case chain.PushDelta(head=head):
-                    delta = local.create_delta_bundle(head, sha, tmpdir / f"{head}-{sha}.bundle")
-                    gcs.replace_bundles_locked(
-                        repo,
-                        lock,
-                        dst,
-                        sha,
-                        delta,
-                        (),
-                        base=head,
-                        ttl=conf.lock_ttl,
-                    )
-            gcs.ensure_head(repo, dst)
+            full = local.create_full_bundle(sha, tmpdir / f"{sha}.bundle")
+        _apply_push_under_lock(
+            repo,
+            local,
+            conf,
+            dst,
+            sha,
+            force=force,
+            tmpdir=tmpdir,
+            full=full,
+            is_ancestor=_is_ancestor,
+        )
 
 
 def delete_ref(repo: gcs.Repo, ref: str, lock_ttl: int, *, require_exists: bool = False) -> None:
@@ -426,22 +449,55 @@ def run_doctor(
 ) -> DoctorRun:
     """Inspect the repository, optionally repairing unhealthy refs and clearing stale locks."""
     report, deep_cache = _inspect_repo(repo, lock_ttl, deep=deep)
-    repairs: dict[str, RepairOutcome] = {}
-    if repair:
-        for ref_report in report.ref_reports:
-            if ref_report.health.state != "healthy":
-                repairs[ref_report.ref] = repair_ref(
-                    repo,
-                    ref_report.ref,
-                    lock_ttl,
-                    deep=deep,
-                    _deep_cache=deep_cache,
-                )
-    cleared_locks: list[LockClearResult] = []
-    if clear_locks:
-        for lock in report.stale_locks:
-            cleared_locks.append(LockClearResult(lock=lock, removed=gcs.delete_lock(repo, lock)))
+    repairs = (
+        {
+            r.ref: repair_ref(repo, r.ref, lock_ttl, deep=deep, _deep_cache=deep_cache)
+            for r in report.ref_reports
+            if r.health.state != "healthy"
+        }
+        if repair
+        else {}
+    )
+    cleared_locks = (
+        [LockClearResult(lock=lock, removed=gcs.delete_lock(repo, lock)) for lock in report.stale_locks]
+        if clear_locks
+        else []
+    )
     return DoctorRun(report=report, repairs=repairs, cleared_locks=cleared_locks)
+
+
+def _apply_compaction_under_lock(
+    repo: gcs.Repo,
+    ref: str,
+    head_sha: str,
+    bundle_path: Path,
+    lock_ttl: int,
+) -> CompactOutcome:
+    with gcs.ref_lock(repo, ref, lock_ttl) as lock:
+        fresh = gcs.list_ref_bundles(repo, ref)
+        fresh_head = chain.pick_head(fresh)
+        if fresh_head is None or fresh_head.sha != head_sha:
+            return HeadMoved(
+                ref=ref,
+                expected_sha=head_sha,
+                new_head_sha=fresh_head.sha if fresh_head else None,
+            )
+        deletes = chain.compaction_deletes(fresh, head_sha)
+        if not deletes:
+            return AlreadyCompact(ref=ref, head_sha=head_sha, bundles=fresh)
+        try:
+            gcs.replace_bundles_locked(
+                repo,
+                lock,
+                ref,
+                head_sha,
+                bundle_path,
+                [b.key for b in deletes],
+                ttl=lock_ttl,
+            )
+        except gcs.RefLockError:
+            return CompactLockLost(ref=ref, head_sha=head_sha)
+        return Compacted(ref=ref, head_sha=head_sha, deletes=deletes)
 
 
 def compact_ref(
@@ -473,31 +529,7 @@ def compact_ref(
     try:
         with tempfile.TemporaryDirectory() as tmpdir:
             path = local.create_full_bundle(head.sha, Path(tmpdir) / f"{head.sha}.bundle")
-            with gcs.ref_lock(repo, ref, lock_ttl) as lock:
-                fresh = gcs.list_ref_bundles(repo, ref)
-                fresh_head = chain.pick_head(fresh)
-                if fresh_head is None or fresh_head.sha != head.sha:
-                    return HeadMoved(
-                        ref=ref,
-                        expected_sha=head.sha,
-                        new_head_sha=fresh_head.sha if fresh_head else None,
-                    )
-                deletes = chain.compaction_deletes(fresh, head.sha)
-                if not deletes:
-                    return AlreadyCompact(ref=ref, head_sha=head.sha, bundles=fresh)
-                try:
-                    gcs.replace_bundles_locked(
-                        repo,
-                        lock,
-                        ref,
-                        head.sha,
-                        path,
-                        [b.key for b in deletes],
-                        ttl=lock_ttl,
-                    )
-                except gcs.RefLockError:
-                    return CompactLockLost(ref=ref, head_sha=head.sha)
-                return Compacted(ref=ref, head_sha=head.sha, deletes=deletes)
+            return _apply_compaction_under_lock(repo, ref, head.sha, path, lock_ttl)
     except (gcs.RefLockError, GitError) as ex:
         return CompactSkipped(ref=ref, head_sha=head.sha, reason=str(ex))
 

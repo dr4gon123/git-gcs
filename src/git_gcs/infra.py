@@ -18,12 +18,7 @@ def _parse_int(raw: str, label: str, *, min_value: int) -> int:
     except ValueError as ex:
         raise ConfigLoadError(f"{label} must be an integer, got '{raw}'") from ex
     if value < min_value:
-        if min_value == 1:
-            requirement = "positive"
-        elif min_value == 0:
-            requirement = "zero or positive"
-        else:
-            requirement = f">= {min_value}"
+        requirement = {0: "zero or positive", 1: "positive"}.get(min_value, f">= {min_value}")
         raise ConfigLoadError(f"{label} must be {requirement}, got {value}")
     return value
 

@@ -28,7 +28,7 @@ from google.api_core import exceptions as gcs_exceptions
 from google.auth.exceptions import GoogleAuthError
 from google.cloud import storage
 
-from git_gcs.chain import SHA_RE, Bundle, parse_bundle_header
+from git_gcs.chain import SHA_RE, Bundle, head_refs, parse_bundle_header
 
 logger = logging.getLogger(__name__)
 
@@ -298,26 +298,30 @@ def _age(repo: Repo, created: datetime) -> float:
     return (repo.now() - created).total_seconds()
 
 
+def _read_lock_host(blob: BlobLike) -> str | None:
+    if blob.size == 0:
+        return "unknown"
+    with _translate_errors():
+        try:
+            raw = blob.download_as_bytes(start=0, end=MAX_METADATA_BYTES - 1)
+        except gcs_exceptions.NotFound:
+            return None
+        except gcs_exceptions.RequestRangeNotSatisfiable:
+            return "unknown"
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return "unknown"
+    return payload.get("host", "unknown") if isinstance(payload, dict) else "unknown"
+
+
 def _parse_lock_info(repo: Repo, blob: BlobLike) -> LockInfo | None:
     """Read lock metadata; returns None if the lock vanished mid-read (avoids ghost LockInfo)."""
     if not blob.name or blob.generation is None or blob.time_created is None:
         return None
-    if blob.size == 0:
-        host = "unknown"
-    else:
-        with _translate_errors():
-            try:
-                raw = blob.download_as_bytes(start=0, end=MAX_METADATA_BYTES - 1)
-            except gcs_exceptions.NotFound:
-                return None
-            except gcs_exceptions.RequestRangeNotSatisfiable:
-                host = "unknown"
-            else:
-                try:
-                    payload = json.loads(raw.decode("utf-8"))
-                    host = payload.get("host", "unknown") if isinstance(payload, dict) else "unknown"
-                except (ValueError, UnicodeDecodeError):
-                    host = "unknown"
+    host = _read_lock_host(blob)
+    if host is None:
+        return None
     return LockInfo(
         lock=Lock(key=blob.name, generation=blob.generation),
         age=_age(repo, blob.time_created),
@@ -359,9 +363,7 @@ def list_ref_bundles(repo: Repo, ref: str) -> list[Bundle]:
 
 
 def list_refs(repo: Repo) -> dict[str, str]:
-    from git_gcs import chain
-
-    return chain.head_refs(list_all_bundles(repo))
+    return head_refs(list_all_bundles(repo))
 
 
 def get_head(repo: Repo) -> str | None:

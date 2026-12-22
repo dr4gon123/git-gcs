@@ -28,10 +28,14 @@ def format_shape(bundles: Sequence[Bundle]) -> str:
     return f"{fulls} full{'s' if fulls != 1 else ''} + {deltas} delta{'s' if deltas != 1 else ''}"
 
 
+def _short_sha(sha: str | None) -> str:
+    return sha[:12] if sha else "(none)"
+
+
 def _chain_line(ref: str, health: ChainHealth) -> str:
     """Report line per spec §7: `ref -> head [chain: N full(s) + M delta(s)]`; a fork names the
     winner explicitly, since what clients see is a pick_newest decision, not a structural given."""
-    sha = health.winner.sha[:12] if health.winner else "(none)"
+    sha = _short_sha(health.winner.sha if health.winner else None)
     line = f"  {ref} -> {sha} [chain: {format_shape(health.chain)}]"
     if health.state == "fork":
         line += f" [fork: clients see {sha}]"
@@ -75,12 +79,12 @@ def _render_repair(outcome: workflows.RepairOutcome) -> None:
                 print(f"    Deleting: {key}")
             if deleted_keys:
                 print(f"    Deleted {len(deleted_keys)} broken bundle(s); next push self-heals")
-            sha = health.winner.sha[:12] if health.winner else "(none)"
+            sha = _short_sha(health.winner.sha if health.winner else None)
             print(f"    Head {sha} is unreachable (gap), not fixable; next push self-heals")
         case workflows.Repaired(health=health, deleted_keys=deleted_keys):
             for key in deleted_keys:
                 print(f"    Deleting: {key}")
-            sha = health.winner.sha[:12] if health.winner else "(none)"
+            sha = _short_sha(health.winner.sha if health.winner else None)
             deleted = len(deleted_keys)
             match health.state:
                 case "fork":
@@ -94,7 +98,7 @@ def _render_repair(outcome: workflows.RepairOutcome) -> None:
 
 def _unhealthy_message(report: workflows.RefReport) -> str:
     health = report.health
-    sha = health.winner.sha[:12] if health.winner else "(none)"
+    sha = _short_sha(health.winner.sha if health.winner else None)
     match health.state:
         case "fork":
             return (
@@ -102,7 +106,7 @@ def _unhealthy_message(report: workflows.RefReport) -> str:
                 f"clients see {sha}; --repair keeps the winner's chain"
             )
         case "gap":
-            base = (health.gap_base or "(none)")[:12]
+            base = _short_sha(health.gap_base)
             return f"  GAP: {report.ref} is broken at {base}, fetch fails mid-walk; --repair cleans up"
         case "redundant":
             return (
@@ -244,7 +248,7 @@ def _render_compact(outcome: workflows.CompactOutcome) -> None:
                 f"{len(deletes)} bundles ({outcome.delete_bytes} bytes) into full {head_sha[:12]}"
             )
         case workflows.HeadMoved(ref=ref, new_head_sha=new_head_sha):
-            new_sha = new_head_sha[:12] if new_head_sha else "(none)"
+            new_sha = _short_sha(new_head_sha)
             print(f"{ref}: skipped, head moved during compaction (now {new_sha}); re-run to finish")
         case workflows.CompactLockLost(ref=ref):
             print(f"{ref}: lock lost during upload; deletes skipped, re-run to finish")
@@ -360,11 +364,11 @@ def main(
     args = create_parser().parse_args(argv)
     init_logging(verbose=args.verbose or env_verbose())
     try:
-        local = git_repo if git_repo is not None else LocalGit()
         match args.command:
             case "doctor":
                 doctor_cmd(args, repo_factory=repo_factory)
             case "compact":
+                local = git_repo if git_repo is not None else LocalGit()
                 compact_cmd(args, local, repo_factory=repo_factory)
             case "protect":
                 protect_cmd(args, repo_factory=repo_factory)
