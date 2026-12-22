@@ -1,4 +1,4 @@
-from conftest import integration_target
+from helpers import integration_target
 
 
 def test_no_env_var_means_no_target(monkeypatch):

@@ -2,7 +2,6 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
-from conftest import FakeBucket
 from google.api_core import exceptions as gcs_exceptions
 from helpers import (
     ORPHAN,
@@ -10,6 +9,7 @@ from helpers import (
     SHA_B,
     SHA_C,
     SHA_D,
+    FakeBucket,
     age_object,
     commit,
     plant,
@@ -348,9 +348,29 @@ def test_compact_ref_head_moved_lock_lost_skipped(
     assert isinstance(skipped_git, workflows.CompactSkipped)
     assert "boom" in skipped_git.reason
 
+    # AlreadyCompact discovered under lock when another client compacted concurrently
+    ref_race = "refs/heads/raced"
+    shas_race, _ = upload_chain(repo, ref_race, work_dir, ["r1", "r2"])
+    race_bundles = gcs.list_ref_bundles(repo, ref_race)
 
-def test_compact_repo_sorts_refs(repo: gcs.Repo, work_dir: Path) -> None:
+    def compact_concurrently(sha: str, dest: Path) -> Path:
+        path = orig_create(sha, dest)
+        old = gcs.list_ref_bundles(repo, ref_race)
+        new_key = gcs.upload_bundle(repo, ref_race, sha, path)
+        gcs.delete_blobs(repo, [b.key for b in old if b.key != new_key])
+        return path
+
+    monkeypatch.setattr(local, "create_full_bundle", compact_concurrently)
+    already_race = workflows.compact_ref(repo, ref_race, race_bundles, local, lock_ttl=60)
+    assert isinstance(already_race, workflows.AlreadyCompact)
+    assert already_race.head_sha == shas_race[-1]
+    assert len(already_race.bundles) == 1
+
+
+def test_compact_repo_empty_and_sorts_refs(repo: gcs.Repo, work_dir: Path) -> None:
     local = LocalGit(work_dir)
+    assert workflows.compact_repo(repo, local, lock_ttl=60) == []
+
     c1 = commit(work_dir, "one")
     full = local.create_full_bundle(c1, work_dir / "one.bundle")
     gcs.upload_bundle(repo, "refs/heads/z", c1, full)
@@ -434,6 +454,29 @@ def test_push_ref_variants(
     with pytest.raises(workflows.PushRejectedError, match="conflicts with existing ref"):
         workflows.push_ref(repo, local, conf, "diverged", f"{ref}/nested", force=False)
 
+    # Pre-lock delta decision that flips to full under lock builds full under lock
+    race_ref = "refs/heads/race-full"
+    run_git(work_dir, "checkout", "-q", "-B", "race", c1)
+    workflows.push_ref(repo, local, conf, "race", race_ref, force=False)
+    race_c2 = commit(work_dir, "race-c2")
+    bucket = _fake_bucket(repo)
+    saw_lock_on_fallback: list[bool] = []
+
+    def vanish_ref_under_lock(prefix: str | None) -> None:
+        if prefix == repo.key("refs/"):
+            bucket.on_list = None
+            bucket.blob(repo.key(race_ref, f"{c1}.bundle")).delete()
+
+    def spy_fallback_full(sha: str, dest: Path) -> Path:
+        saw_lock_on_fallback.append(bucket.has_key(repo.key(race_ref, gcs.LOCK_NAME)))
+        return real_create_full(sha, dest)
+
+    bucket.on_list = vanish_ref_under_lock
+    monkeypatch.setattr(local, "create_full_bundle", spy_fallback_full)
+    workflows.push_ref(repo, local, conf, "race", race_ref, force=False)
+    assert saw_lock_on_fallback == [True]
+    assert [(b.kind, b.sha) for b in gcs.list_ref_bundles(repo, race_ref)] == [("full", race_c2)]
+
     # delete_ref delegate
     workflows.delete_ref(repo, gap_ref, lock_ttl=60, require_exists=True)
     assert gcs.list_ref_bundles(repo, gap_ref) == []
@@ -447,6 +490,9 @@ def test_fetch_ref_error_mapping_and_happy_path(repo: gcs.Repo, work_dir: Path, 
 
     with pytest.raises(workflows.FetchError, match="invalid ref"):
         workflows.fetch_ref(repo, dst_local, "bad-ref", SHA_A, [], uri)
+
+    with pytest.raises(workflows.FetchError, match="invalid ref"):
+        workflows.fetch_ref(repo, dst_local, ref, "not-a-sha", [], uri)
 
     with pytest.raises(workflows.FetchError, match="broken at"):
         workflows.fetch_ref(repo, dst_local, ref, SHA_A, [], uri)

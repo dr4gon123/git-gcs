@@ -109,12 +109,6 @@ def bundle_chain(bundles: list[Bundle], tip: str) -> list[Bundle]:
     return chain
 
 
-def chain_gaps(bundles: list[Bundle]) -> list[Bundle]:
-    """Deltas whose base no bundle on the ref provides — a broken chain (glossary: gap)."""
-    tips = {b.sha for b in bundles}
-    return [b for b in bundles if b.kind == "delta" and b.base not in tips]
-
-
 def chain_garbage(bundles: list[Bundle]) -> list[Bundle]:
     """Bundles on no head's chain (glossary: garbage) — invisible to clients, safe to delete."""
     reachable = {b.key for head in head_bundles(bundles) for b in bundle_chain(bundles, head.sha)}

@@ -3,12 +3,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-from conftest import FakeBucket
+from google.api_core import exceptions as gcs_exceptions
 from helpers import (
     SHA_A,
     SHA_B,
     SHA_C,
     SHA_D,
+    FakeBucket,
     age_object,
     make_bundle,
     plant,
@@ -90,6 +91,34 @@ def test_check_head_prompts_and_updates_when_refs_present(
     assert "[1] refs/heads/main" in out
     assert "HEAD updated to refs/heads/main" in out
     assert gcs.get_head(repo) == "refs/heads/main"
+
+
+@pytest.mark.parametrize("raw_input", ["", "not-a-number", "99"])
+def test_check_head_skips_cleanly_on_invalid_or_empty_input(
+    repo: gcs.Repo,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    raw_input: str,
+) -> None:
+    monkeypatch.setattr("builtins.input", lambda _prompt="": raw_input)
+    cli.check_head(repo, "refs/heads/missing", {"refs/heads/main": SHA_A})
+
+    out = capsys.readouterr().out
+    assert "HEAD updated" not in out
+    assert gcs.get_head(repo) is None
+
+
+def test_check_head_skips_cleanly_on_eof(
+    repo: gcs.Repo, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def raise_eof(_prompt: str = "") -> str:
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", raise_eof)
+    cli.check_head(repo, "refs/heads/missing", {"refs/heads/main": SHA_A})
+
+    assert "HEAD updated" not in capsys.readouterr().out
+    assert gcs.get_head(repo) is None
 
 
 def test_render_compact_variants(capsys: pytest.CaptureFixture[str]) -> None:
@@ -195,6 +224,17 @@ def test_render_repair_and_chains_pure(capsys: pytest.CaptureFixture[str]) -> No
     assert f"FORK: {ref} has 2 heads, clients see {SHA_B[:12]}" in out
     assert "DEEP MISMATCH: bad (mismatch)" in out
     assert f"Kept fork winner {SHA_B[:12]}, deleted 1 other bundle(s)" in out
+
+
+def test_compact_cmd_empty_repo_prints_empty_message(
+    repo: gcs.Repo, work_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cli.main(
+        ["compact", "gcs://bucket/my-repo"],
+        repo_factory=lambda _uri: repo,
+        git_repo=LocalGit(work_dir),
+    )
+    assert "No refs found. Repository appears empty." in capsys.readouterr().out
 
 
 def test_compact_cmd_honors_env_lock_ttl_and_flag_override(
@@ -370,7 +410,26 @@ def test_cli_rejects_non_positive_lock_ttl() -> None:
 def test_branch_name_rejects_refs_prefix() -> None:
     assert cli.branch_name("main") == "main"
     assert cli.branch_name("feature/foo") == "feature/foo"
-    for invalid in ["refs/heads/main", "refs/tags/v1", "refs/foo"]:
+    for invalid in [
+        "refs/heads/main",
+        "refs/tags/v1",
+        "refs/foo",
+        "a b",
+        "feat..ure",
+        "a~1",
+        "a^2",
+        "a:b",
+        "a?b",
+        "a*b",
+        "a[0]",
+        "a\\b",
+        "a@{1}",
+        "a.lock",
+        ".hidden",
+        "a//b",
+        "a/",
+        "a\x01b",
+    ]:
         with pytest.raises(argparse.ArgumentTypeError, match="invalid branch name"):
             cli.branch_name(invalid)
     with pytest.raises(SystemExit):
@@ -443,3 +502,24 @@ def test_main_dispatch_and_uniform_error_prefix(
     # doctor dispatch
     cli.main(["doctor", "gcs://b/p"], repo_factory=factory, git_repo=local)
     assert "Analyzing repository at gcs://b/p" in capsys.readouterr().out
+
+    # delete-branch with active lock -> RefLockError uniform "Error: " exit
+    plant(repo, "refs/heads/locked", SHA_C)
+    lock = gcs.acquire_lock(repo, "refs/heads/locked", ttl=60)
+    assert lock is not None
+    with pytest.raises(SystemExit) as exc_lock:
+        cli.main(["delete-branch", "gcs://b/p", "-b", "locked"], repo_factory=factory, git_repo=local)
+    assert isinstance(exc_lock.value.code, str)
+    assert exc_lock.value.code.startswith("Error: ")
+    assert "lock" in exc_lock.value.code.lower()
+
+    # storage failure -> StorageError uniform "Error: " exit
+    def fail_list(_prefix: str | None) -> None:
+        raise gcs_exceptions.ServiceUnavailable("backend down")
+
+    _fake_bucket(repo).on_list = fail_list
+    with pytest.raises(SystemExit) as exc_storage:
+        cli.main(["doctor", "gcs://b/p"], repo_factory=factory, git_repo=local)
+    assert isinstance(exc_storage.value.code, str)
+    assert exc_storage.value.code.startswith("Error: ")
+    assert "backend down" in exc_storage.value.code

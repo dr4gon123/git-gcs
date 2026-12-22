@@ -2,7 +2,7 @@ import logging
 from pathlib import Path
 
 import pytest
-from conftest import commit
+from helpers import commit
 
 from git_gcs.local_git import BundleApplyError, GitError, LocalGit
 

@@ -1,16 +1,192 @@
+import itertools
+import os
 import subprocess
-from datetime import timedelta
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from google.api_core import exceptions as gcs_exceptions
 
 from git_gcs import gcs
+
+_generations = itertools.count(1)
 
 SHA_A = "a" * 40
 SHA_B = "b" * 40
 SHA_C = "c" * 40
 SHA_D = "d" * 40
 ORPHAN = "f" * 40
+
+# Integration targets (spec §8): STORAGE_EMULATOR_HOST selects the fake-gcs-server,
+# GIT_GCS_TEST_BUCKET real GCS (never creating the bucket); with neither set the
+# integration tests are skipped.
+EMULATOR_ENV = "STORAGE_EMULATOR_HOST"
+TEST_BUCKET_ENV = "GIT_GCS_TEST_BUCKET"
+TEST_PROJECT_ENV = "GIT_GCS_TEST_PROJECT"
+DEFAULT_TEST_PROJECT = "git-gcs"
+FAKE_BUCKET = "git-remote-gcs-test"
+NO_TARGET_SKIP_REASON = (
+    "needs an integration target: set STORAGE_EMULATOR_HOST (fake) or GIT_GCS_TEST_BUCKET (real GCS)"
+)
+REAL_ONLY_SKIP_REASON = "fake-gcs-server ignores delete-time if_generation_match"
+
+
+def integration_target() -> str | None:
+    """The integration target selected by the environment: "fake", "real" or None."""
+    if os.environ.get(EMULATOR_ENV):
+        return "fake"
+    if os.environ.get(TEST_BUCKET_ENV):
+        return "real"
+    return None
+
+
+@dataclass
+class FakeObject:
+    data: bytes
+    generation: int = field(default_factory=lambda: next(_generations))
+    time_created: datetime = field(default_factory=lambda: datetime.now(UTC))
+    updated: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+
+class FakeBlob:
+    """The subset of google.cloud.storage.Blob that git_gcs uses, including generation preconditions."""
+
+    def __init__(self, bucket: "FakeBucket", name: str, obj: FakeObject | None = None):
+        self.bucket = bucket
+        self.name = name
+        self.generation: int | None = None
+        self.time_created: datetime | None = None
+        self.updated: datetime | None = None
+        self._size: int | None = None
+        if obj is not None:
+            self._load(obj)
+
+    def _load(self, obj: FakeObject) -> None:
+        self.generation = obj.generation
+        self.time_created = obj.time_created
+        self.updated = obj.updated
+        self._size = len(obj.data)
+
+    def _current(self) -> FakeObject:
+        obj = self.bucket.objects.get(self.name)
+        if obj is None or (self.generation is not None and obj.generation != self.generation):
+            raise gcs_exceptions.NotFound(self.name)
+        return obj
+
+    def upload_from_string(
+        self,
+        data: bytes | str,
+        *,
+        content_type: str = "text/plain",
+        if_generation_match: int | None = None,
+    ) -> None:
+        del content_type
+        current = self.bucket.objects.get(self.name)
+        if if_generation_match is not None and (current.generation if current else 0) != if_generation_match:
+            raise gcs_exceptions.PreconditionFailed(self.name)
+        obj = FakeObject(data.encode() if isinstance(data, str) else data)
+        self.bucket.objects[self.name] = obj
+        self._load(obj)
+        self.bucket.uploads.append(self.name)
+        if self.bucket.on_upload is not None:
+            self.bucket.on_upload(self.name)
+
+    def upload_from_filename(self, filename: str) -> None:
+        self.upload_from_string(Path(filename).read_bytes())
+
+    def download_as_bytes(self, *, start: int | None = None, end: int | None = None) -> bytes:
+        is_range = start is not None or end is not None
+        if is_range:
+            self.bucket.range_reads.append((self.name, start, end))
+        else:
+            self.bucket.downloads.append(self.name)
+        if self.bucket.on_download is not None:
+            self.bucket.on_download(self.name)
+        data = self._current().data
+        if not is_range:
+            return data
+        lo = start or 0
+        if len(data) == 0 or lo >= len(data):
+            raise gcs_exceptions.RequestRangeNotSatisfiable(self.name)
+        hi = None if end is None else end + 1
+        return data[lo:hi]
+
+    @property
+    def size(self) -> int | None:
+        return self._size
+
+    def download_to_filename(self, filename: str) -> None:
+        self.bucket.downloads.append(self.name)
+        if self.bucket.on_download is not None:
+            self.bucket.on_download(self.name)
+        Path(filename).write_bytes(self._current().data)
+
+    def delete(self, *, if_generation_match: int | None = None) -> None:
+        if self.bucket.on_delete is not None:
+            self.bucket.on_delete(self.name)
+        current = self.bucket.objects.get(self.name)
+        if current is None:
+            raise gcs_exceptions.NotFound(self.name)
+        if if_generation_match is not None and current.generation != if_generation_match:
+            raise gcs_exceptions.PreconditionFailed(self.name)
+        del self.bucket.objects[self.name]
+        self.bucket.deletes.append(self.name)
+
+    def reload(self) -> None:
+        obj = self.bucket.objects.get(self.name)
+        if obj is None:
+            raise gcs_exceptions.NotFound(self.name)
+        self._load(obj)
+
+    def exists(self) -> bool:
+        return self.name in self.bucket.objects
+
+
+class FakeBucket:
+    def __init__(self) -> None:
+        self.objects: dict[str, FakeObject] = {}
+        self.range_reads: list[tuple[str, int | None, int | None]] = []
+        self.downloads: list[str] = []
+        self.uploads: list[str] = []
+        self.deletes: list[str] = []
+        self.list_calls: int = 0
+        self.on_upload: Callable[[str], None] | None = None
+        self.on_download: Callable[[str], None] | None = None
+        self.on_delete: Callable[[str], None] | None = None
+        self.on_list: Callable[[str | None], None] | None = None
+
+    def blob(self, blob_name: str) -> FakeBlob:
+        return FakeBlob(self, blob_name)
+
+    def list_blobs(self, *, prefix: str | None = None) -> list[FakeBlob]:
+        self.list_calls += 1
+        if self.on_list is not None:
+            self.on_list(prefix)
+        pref = prefix or ""
+        return [FakeBlob(self, k, o) for k, o in sorted(self.objects.items()) if k.startswith(pref)]
+
+    def has_key(self, key: str) -> bool:
+        return key in self.objects
+
+    def keys(self, prefix: str = "") -> list[str]:
+        return [k for k in sorted(self.objects) if k.startswith(prefix)]
+
+    def read_bytes(self, key: str) -> bytes:
+        return self.objects[key].data
+
+    def age_object(self, key: str, seconds: float) -> None:
+        obj = self.objects[key]
+        obj.time_created -= timedelta(seconds=seconds)
+        obj.updated -= timedelta(seconds=seconds)
+
+    def clear_records(self) -> None:
+        self.range_reads.clear()
+        self.downloads.clear()
+        self.uploads.clear()
+        self.deletes.clear()
+        self.list_calls = 0
 
 
 def run_git(cwd: Path, *args: str) -> str:
@@ -47,12 +223,7 @@ def age_object(repo: gcs.Repo, key: str, seconds: float) -> None:
     if callable(bucket_age):
         bucket_age(key, seconds)
         return
-    objects = getattr(repo.bucket, "objects", None)
-    if objects is None:
-        raise TypeError(f"bucket {type(repo.bucket).__name__} does not support age_object")
-    obj = objects[key]
-    obj.time_created -= timedelta(seconds=seconds)
-    obj.updated -= timedelta(seconds=seconds)
+    raise TypeError(f"bucket {type(repo.bucket).__name__} does not support age_object")
 
 
 def make_chain(work_dir: Path, names: list[str] | tuple[str, ...]) -> tuple[list[str], dict[str, Path]]:

@@ -1,11 +1,12 @@
 import io
 import logging
+import sys
 
 import pytest
-from conftest import FakeBucket
 from google.auth.exceptions import GoogleAuthError
 from helpers import (
     ORPHAN,
+    FakeBucket,
     age_object,
     commit,
     make_bundle,
@@ -221,7 +222,7 @@ def test_push_lock_lost_during_delta_upload_leaves_fork(repo, conf, work_dir):
     bundles = gcs.list_ref_bundles(repo, "refs/heads/main")
     assert f"{base}-{fake}.bundle" in {b.key.rpartition("/")[2] for b in bundles}
     assert len(chain.head_bundles(bundles)) == 2
-    assert chain.chain_gaps(bundles) == []
+    assert not chain.has_winner_gap(bundles)
 
 
 def test_invalid_refspec(repo, conf, work_dir):
@@ -555,3 +556,69 @@ def test_protocol_framing_with_spaces_in_prefix(conf, work_dir, clone_dir):
 
     _fetch(spaced_repo, clone_dir, conf, "refs/heads/main", sha, uri=spaced_uri)
     assert run_git(clone_dir, "cat-file", "-t", sha) == "commit"
+
+
+def test_list_cmd_empty_and_dangling_head_fallback(repo, conf, work_dir):
+    assert remote.list_cmd(repo) == []
+
+    sha_b = commit(work_dir, "b")
+    assert _push(repo, work_dir, conf, "refs/heads/main:refs/heads/b") == "ok refs/heads/b"
+    sha_a = commit(work_dir, "a")
+    assert _push(repo, work_dir, conf, "refs/heads/main:refs/heads/a") == "ok refs/heads/a"
+    gcs.set_head(repo, "refs/heads/deleted")
+
+    assert remote.list_cmd(repo) == [
+        f"{sha_a} refs/heads/a",
+        f"{sha_b} refs/heads/b",
+        "@refs/heads/a HEAD",
+    ]
+
+
+def test_run_option_and_unknown_command(repo, conf, work_dir):
+    logger = logging.getLogger("git_gcs")
+    prev_level = logger.level
+    try:
+        stdout = io.StringIO()
+        remote.run(
+            repo,
+            LocalGit(work_dir),
+            conf,
+            URI,
+            io.StringIO("option verbosity 2\noption progress true\n\n"),
+            stdout,
+        )
+        assert stdout.getvalue() == "ok\nunsupported\n"
+        assert logger.level == logging.DEBUG
+    finally:
+        logger.setLevel(prev_level)
+
+    with pytest.raises(ValueError, match="unknown command: bogus foo"):
+        remote.run(repo, LocalGit(work_dir), conf, URI, io.StringIO("bogus foo\n\n"), io.StringIO())
+
+
+def test_main_usage_dispatch_and_error(repo, conf, work_dir, monkeypatch: pytest.MonkeyPatch):
+    logger = logging.getLogger("git_gcs")
+    prev_level = logger.level
+    try:
+        for argv in (["git-remote-gcs"], ["git-remote-gcs", "origin"]):
+            monkeypatch.setattr(sys, "argv", argv)
+            with pytest.raises(SystemExit, match="Usage: git-remote-gcs <remote-name> <url>"):
+                remote.main()
+
+        sha = commit(work_dir, "a")
+        assert _push(repo, work_dir, conf, "refs/heads/main:refs/heads/main") == "ok refs/heads/main"
+
+        stdout = io.StringIO()
+        monkeypatch.setattr(sys, "argv", ["git-remote-gcs", "origin", URI])
+        monkeypatch.setattr(sys, "stdin", io.StringIO("capabilities\nlist\n\n"))
+        monkeypatch.setattr(sys, "stdout", stdout)
+        monkeypatch.setattr(gcs.Repo, "from_uri", lambda _uri: repo)
+        monkeypatch.chdir(work_dir)
+        remote.main()
+        assert stdout.getvalue() == f"push\nfetch\noption\n\n{sha} refs/heads/main\n@refs/heads/main HEAD\n\n"
+
+        monkeypatch.setattr(sys, "stdin", io.StringIO("bogus cmd\n\n"))
+        with pytest.raises(SystemExit, match="^git-remote-gcs: unknown command: bogus cmd$"):
+            remote.main()
+    finally:
+        logger.setLevel(prev_level)
