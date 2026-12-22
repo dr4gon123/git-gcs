@@ -1,11 +1,17 @@
-"""Pure in-process Chain graph analysis, health classification, and Compaction/repair planning.
+"""Pure in-process Chain graph analysis, health classification, compaction/repair planning, and
+bundle header inspection.
 
-Zero I/O, zero GCS SDK imports, zero key-layout knowledge: operates strictly on Bundle values.
+Zero I/O, zero GCS SDK imports, zero key-layout knowledge: operates strictly on Bundle values
+and raw bundle header bytes.
 """
 
+import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Literal
+
+SHA_RE = re.compile(r"[0-9a-f]{40}")
 
 
 @dataclass(frozen=True)
@@ -27,6 +33,15 @@ class ChainHealth:
     winner: Bundle | None  # what clients see: the head (newest tie-break on fork)
     chain: list[Bundle] = field(default_factory=list)  # the winner's chain, oldest first
     extra: list[Bundle] = field(default_factory=list)  # bundles --repair deletes
+    heads_count: int = 0
+
+
+@dataclass(frozen=True)
+class PushDecision:
+    """Pure push classification for one ref."""
+
+    action: Literal["noop", "reject_non_ff", "full", "delta"]
+    head: str | None
 
 
 @dataclass(frozen=True)
@@ -150,17 +165,80 @@ def chain_health(bundles: list[Bundle], deep_bad: dict[str, str] | None = None) 
         return ChainHealth(state="garbage", winner=None, extra=list(bundles))
     chain = bundle_chain(effective, winner.sha)
     heads = {b.sha for b in head_bundles(effective)}
+    heads_count = len(heads)
     garbage = chain_garbage(effective)
     off_winner = [*_chain_off_winner(effective, chain), *bad]
-    if len(heads) > 1:
-        return ChainHealth("fork", winner, chain, off_winner)
+    if heads_count > 1:
+        return ChainHealth("fork", winner, chain, off_winner, heads_count=heads_count)
     if chain[0].kind == "delta":  # the walk stopped at a missing base: fetching fails mid-walk
-        return ChainHealth("gap", winner, chain, off_winner)
+        return ChainHealth("gap", winner, chain, off_winner, heads_count=heads_count)
     if not deep_bad and not garbage:
-        return ChainHealth("healthy", winner, chain)
+        return ChainHealth("healthy", winner, chain, heads_count=heads_count)
     if not deep_bad and _links_are_covered(effective, winner.sha, garbage):
-        return ChainHealth("redundant", winner, chain, garbage)
-    return ChainHealth("garbage", winner, chain, off_winner)
+        return ChainHealth("redundant", winner, chain, garbage, heads_count=heads_count)
+    return ChainHealth("garbage", winner, chain, off_winner, heads_count=heads_count)
+
+
+def has_winner_gap(bundles: list[Bundle]) -> bool:
+    """Whether the winner's chain stops at a delta with a missing base (matching chain_health)."""
+    winner = pick_head(bundles)
+    if winner is None:
+        return False
+    chain = bundle_chain(bundles, winner.sha)
+    return bool(chain) and chain[0].kind == "delta"
+
+
+def classify_push(
+    bundles: list[Bundle],
+    sha: str,
+    *,
+    force: bool,
+    max_chain: int,
+    is_ancestor: Callable[[str, str], bool],
+) -> PushDecision:
+    """Classify a push of `sha` onto a ref's bundles without touching GCS or local git."""
+    head = winner.sha if (winner := pick_head(bundles)) else None
+    if head == sha:
+        return PushDecision("noop", head)
+    if head is None:
+        return PushDecision("full", None)
+    if force:
+        return PushDecision("full", head)
+    if not is_ancestor(head, sha):
+        return PushDecision("reject_non_ff", head)
+    if has_winner_gap(bundles) or reaches_chain_limit(bundles, max_chain):
+        return PushDecision("full", head)
+    return PushDecision("delta", head)
+
+
+def parse_bundle_header(raw: bytes) -> tuple[list[str], list[str]]:
+    """Parse (prerequisite shas, ref shas) from a git bundle v2 plain-text header.
+
+    Reads only lines before the blank line separating the header from the binary PACK;
+    the ref *name* is not returned (pinned temp refs make it cosmetic).
+    """
+    prereqs: list[str] = []
+    ref_shas: list[str] = []
+    for raw_line in raw.split(b"\n"):
+        if not raw_line.strip() or raw_line.startswith(b"PACK"):
+            break
+        line = raw_line.decode("ascii", errors="ignore")
+        if line.startswith("-"):
+            if SHA_RE.fullmatch(line[1:41]):
+                prereqs.append(line[1:41])
+        elif SHA_RE.fullmatch(line[:40]):
+            ref_shas.append(line[:40])
+    return prereqs, ref_shas
+
+
+def header_mismatch(bundle: Bundle, prereqs: list[str], ref_shas: list[str]) -> str | None:
+    """Return why a bundle's header contradicts its key (spec §7 --deep), or None if valid."""
+    if bundle.kind == "delta" and prereqs != [bundle.base]:
+        base = (bundle.base or "(none)")[:12]
+        return f"prerequisite(s) {prereqs or ['none']} != base {base}"
+    if bundle.sha not in ref_shas:
+        return f"ref line(s) {ref_shas or ['none']} don't name tip {bundle.sha[:12]}"
+    return None
 
 
 def compaction_deletes(bundles: list[Bundle], head_sha: str) -> list[Bundle]:

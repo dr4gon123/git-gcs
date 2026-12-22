@@ -1,22 +1,19 @@
-"""Local git subprocess seam and git bundle v2 header parsing.
+"""Local git subprocess seam.
 
 Encapsulates working directory, option-injection guards, stderr surfacing, pinned temp-ref
-lifecycles, batched object checks, and pure bundle-header inspection.
+lifecycles, and batched object checks.
 """
 
 import logging
-import re
 import subprocess
 import uuid
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
-from git_gcs.chain import Bundle
+from git_gcs.chain import SHA_RE
 
 logger = logging.getLogger(__name__)
-
-SHA_RE = re.compile(r"[0-9a-f]{40}")
 
 
 class GitError(Exception):
@@ -38,35 +35,6 @@ class BundleApplyError(Exception):
         self.sha = sha
         self.cause = cause
         super().__init__(f"bundle {sha[:12]} failed: {cause}")
-
-
-def parse_bundle_header(raw: bytes) -> tuple[list[str], list[str]]:
-    """Parse (prerequisite shas, ref shas) from a git bundle v2 plain-text header.
-
-    Reads only lines before the blank line separating the header from the binary PACK;
-    the ref *name* is not returned (pinned temp refs make it cosmetic).
-    """
-    prereqs: list[str] = []
-    ref_shas: list[str] = []
-    for raw_line in raw.split(b"\n"):
-        if not raw_line.strip() or raw_line.startswith(b"PACK"):
-            break
-        line = raw_line.decode("ascii", errors="ignore")
-        if line.startswith("-"):
-            prereqs.append(line[1:41])
-        elif SHA_RE.fullmatch(line[:40]):
-            ref_shas.append(line[:40])
-    return prereqs, ref_shas
-
-
-def header_mismatch(bundle: Bundle, prereqs: list[str], ref_shas: list[str]) -> str | None:
-    """Return why a bundle's header contradicts its key (spec §7 --deep), or None if valid."""
-    if bundle.kind == "delta" and prereqs != [bundle.base]:
-        base = (bundle.base or "(none)")[:12]
-        return f"prerequisite(s) {prereqs or ['none']} != base {base}"
-    if bundle.sha not in ref_shas:
-        return f"ref line(s) {ref_shas or ['none']} don't name tip {bundle.sha[:12]}"
-    return None
 
 
 class LocalGit:
@@ -121,7 +89,7 @@ class LocalGit:
         if not valid:
             return missing
         output = self.run("cat-file", "--batch-check=%(objectname)", input_text="\n".join(valid) + "\n")
-        for sha, line in zip(valid, output.splitlines(), strict=False):
+        for sha, line in zip(valid, output.splitlines(), strict=True):
             if line.endswith(" missing"):
                 missing.add(sha)
         return missing

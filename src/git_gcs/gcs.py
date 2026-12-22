@@ -29,13 +29,12 @@ from google.api_core import exceptions as gcs_exceptions
 from google.cloud import storage
 
 from git_gcs import chain
-from git_gcs.chain import Bundle, ChainHealth
-from git_gcs.local_git import SHA_RE as SHA_RE
-from git_gcs.local_git import GitError, LocalGit, header_mismatch, parse_bundle_header
+from git_gcs.chain import SHA_RE, Bundle, ChainHealth, header_mismatch, parse_bundle_header
+from git_gcs.local_git import GitError, LocalGit
 
 logger = logging.getLogger(__name__)
 
-BUNDLE_KEY_RE = re.compile(r"^([0-9a-f]{40})(?:-([0-9a-f]{40}))?\.bundle$")
+BUNDLE_KEY_RE = re.compile(rf"^({SHA_RE.pattern})(?:-({SHA_RE.pattern}))?\.bundle$")
 LOCK_NAME = "LOCK.lock"
 PROTECTED_NAME = "PROTECTED"
 HEADER_CHUNK_BYTES = 8192

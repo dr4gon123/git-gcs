@@ -12,21 +12,11 @@ def env_verbose() -> bool:
     return os.getenv("GIT_REMOTE_GCS_VERBOSE", "0") == "1"
 
 
-def resolve_lock_ttl(explicit: int | None) -> int:
-    """Resolve effective lock TTL: positive CLI flag when passed, else GIT_REMOTE_GCS_LOCK_TTL (or 60)."""
-    if explicit is not None:
-        if explicit <= 0:
-            raise ConfigLoadError(f"--lock-ttl must be positive, got {explicit}")
-        return explicit
-    return Config.from_env().lock_ttl
-
-
-def _env_int(name: str, default: str, *, min_value: int) -> int:
-    raw = os.getenv(name, default)
+def _parse_int(raw: str, label: str, *, min_value: int) -> int:
     try:
         value = int(raw)
     except ValueError as ex:
-        raise ConfigLoadError(f"{name} must be an integer, got '{raw}'") from ex
+        raise ConfigLoadError(f"{label} must be an integer, got '{raw}'") from ex
     if value < min_value:
         if min_value == 1:
             requirement = "positive"
@@ -34,8 +24,29 @@ def _env_int(name: str, default: str, *, min_value: int) -> int:
             requirement = "zero or positive"
         else:
             requirement = f">= {min_value}"
-        raise ConfigLoadError(f"{name} must be {requirement}, got {value}")
+        raise ConfigLoadError(f"{label} must be {requirement}, got {value}")
     return value
+
+
+def parse_positive_int(raw: str, label: str) -> int:
+    return _parse_int(raw, label, min_value=1)
+
+
+def _env_int(name: str, default: str, *, min_value: int) -> int:
+    return _parse_int(os.getenv(name, default), name, min_value=min_value)
+
+
+def env_lock_ttl() -> int:
+    return _env_int("GIT_REMOTE_GCS_LOCK_TTL", "60", min_value=1)
+
+
+def resolve_lock_ttl(explicit: int | None) -> int:
+    """Resolve effective lock TTL: positive CLI flag when passed, else GIT_REMOTE_GCS_LOCK_TTL (or 60)."""
+    if explicit is not None:
+        if explicit <= 0:
+            raise ConfigLoadError(f"lock TTL must be positive, got {explicit}")
+        return explicit
+    return env_lock_ttl()
 
 
 @dataclass(frozen=True)
@@ -46,7 +57,7 @@ class Config:
 
     @classmethod
     def from_env(cls) -> "Config":
-        lock_ttl = _env_int("GIT_REMOTE_GCS_LOCK_TTL", "60", min_value=1)
+        lock_ttl = env_lock_ttl()
         max_chain = _env_int("GIT_REMOTE_GCS_MAX_CHAIN", "20", min_value=0)
         return cls(verbose=env_verbose(), lock_ttl=lock_ttl, max_chain=max_chain)
 

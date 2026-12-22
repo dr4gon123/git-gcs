@@ -11,7 +11,7 @@ sync: ## sync project with uv
 	uv sync
 
 test: ## run tests, integration tests are skipped without a fake GCS server
-	uv run pytest tests/
+	env -u STORAGE_EMULATOR_HOST -u GIT_GCS_TEST_BUCKET uv run pytest tests/
 
 test-integration: ## run all tests against the fake GCS server started with `make fake-gcs`
 	STORAGE_EMULATOR_HOST=http://localhost:4443 uv run pytest tests/
@@ -41,12 +41,12 @@ fmt: ## format the source code with ruff
 
 clean: ## delete all pycache, .pyc, .pyo and .egg-info files
 	-rm -rf ./src/git_gcs.egg-info dist/ build/
-	find . -type f -name '*.py[co]' -delete -o -type d -name __pycache__ -delete
+	find . -path './.venv' -prune -o \( -type f -name '*.py[co]' -o -type d -name __pycache__ \) -exec rm -rf {} +
 
 build: clean ## build sdist and wheel into dist/
 	uv build
 
-dist: lint typecheck test build ## build and check the distribution with twine
+dist: lint typecheck test build check-dist ## build and check the distribution (check-dist, twine)
 	uv run --group build twine check dist/*
 
 check-dist: ## extra packaging checks (manifest, wheel contents, metadata)

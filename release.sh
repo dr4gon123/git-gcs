@@ -39,7 +39,7 @@ rc=0
 git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null || rc=$?
 [[ $rc -eq 2 ]] || die "tag $TAG already exists on origin, or origin is unreachable"
 
-echo "make dist runs lint and unit tests only, run make test-integration before releasing"
+echo "make dist runs lint, typecheck, offline unit tests, build, and packaging checks (check-dist, twine check); run make test-integration before releasing"
 confirm_or_exit "Release $TAG from $(git rev-parse --short HEAD)?"
 
 # setuptools_scm takes the version from the tag, so it has to exist before building.

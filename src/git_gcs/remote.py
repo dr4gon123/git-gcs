@@ -70,7 +70,7 @@ def fetch_ref(
     git_repo: LocalGit | None = None,
 ) -> None:
     """Make the objects for `sha` available locally; git updates the real refs after the batch."""
-    if not gcs.is_valid_ref(ref) or not gcs.SHA_RE.fullmatch(sha):
+    if not gcs.is_valid_ref(ref) or not chain.SHA_RE.fullmatch(sha):
         raise FetchError(f"refusing to fetch invalid ref '{ref}' ({sha})")
     local = git_repo or LocalGit()
     logger.debug("fetching %s (%s)", ref, sha)
