@@ -2,12 +2,9 @@ import logging
 from pathlib import Path
 
 import pytest
-from helpers import commit
+from helpers import SHA_A, commit
 
 from git_gcs.local_git import BundleApplyError, GitError, LocalGit
-
-SHA_A = "a" * 40
-SHA_B = "b" * 40
 
 
 def _init_repo(path: Path, git_env: None) -> LocalGit:

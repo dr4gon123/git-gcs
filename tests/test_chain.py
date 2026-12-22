@@ -1,30 +1,17 @@
-from datetime import UTC, datetime, timedelta
-
 from helpers import ORPHAN, SHA_A, SHA_B, SHA_C, SHA_D
+from helpers import make_test_bundle as _bundle
 
 from git_gcs import chain
-from git_gcs.chain import Bundle, PushDecision
-
-T0 = datetime(2026, 1, 1, tzinfo=UTC)
-
-
-def _bundle(
-    sha: str,
-    base: str | None = None,
-    offset_s: int = 0,
-    size: int = 100,
-    ref: str = "refs/heads/main",
-) -> Bundle:
-    filename = f"{base}-{sha}.bundle" if base else f"{sha}.bundle"
-    return Bundle(
-        ref=ref,
-        sha=sha,
-        kind="delta" if base else "full",
-        base=base,
-        key=f"repo/{ref}/{filename}",
-        updated=T0 + timedelta(seconds=offset_s),
-        size=size,
-    )
+from git_gcs.chain import (
+    CompactAlready,
+    CompactFork,
+    CompactNoHead,
+    CompactReady,
+    PushDelta,
+    PushFull,
+    PushNoop,
+    PushRejectNonFF,
+)
 
 
 def test_head_bundles_single_fork_and_shared_tip() -> None:
@@ -149,6 +136,7 @@ def test_chain_health_six_scenarios() -> None:
     assert gap.chain == [gapped_link]
     assert gap.extra == []
     assert gap.heads_count == 1
+    assert gap.gap_base == ORPHAN
 
     # 5. Garbage (unreachable orphan delta without deep_bad)
     orphan_delta = _bundle(SHA_B, base=ORPHAN, offset_s=5)
@@ -206,21 +194,27 @@ def test_plan_compaction_identifies_deletes_without_gcs_keys() -> None:
 
     plan = chain.plan_compaction(bundles)
 
-    assert plan.status == "compact"
-    assert plan.head is not None and plan.head.sha == SHA_C
+    assert isinstance(plan, CompactReady)
+    assert plan.head.sha == SHA_C
     assert len(plan.deletes) == 3
     assert plan.delete_bytes == 610
 
 
 def test_plan_compaction_no_head_already_compact_and_fork() -> None:
-    assert chain.plan_compaction([]).status == "no_head"
-    assert chain.plan_compaction([_bundle(SHA_A, base=SHA_B), _bundle(SHA_B, base=SHA_A)]).status == "no_head"
-    assert chain.plan_compaction([_bundle(SHA_A)]).status == "already_compact"
+    assert isinstance(chain.plan_compaction([]), CompactNoHead)
+    assert isinstance(
+        chain.plan_compaction([_bundle(SHA_A, base=SHA_B), _bundle(SHA_B, base=SHA_A)]),
+        CompactNoHead,
+    )
+    already = chain.plan_compaction([_bundle(SHA_A)])
+    assert isinstance(already, CompactAlready)
+    assert already.head.sha == SHA_A
 
     forked = [_bundle(SHA_A, offset_s=0), _bundle(SHA_B, offset_s=10)]
     plan = chain.plan_compaction(forked)
-    assert plan.status == "fork"
+    assert isinstance(plan, CompactFork)
     assert plan.heads_count == 2
+    assert plan.head.sha == SHA_B
 
 
 def test_reaches_chain_limit() -> None:
@@ -293,25 +287,23 @@ def test_classify_push_decisions() -> None:
         raise AssertionError(f"is_ancestor({a}, {b}) should not be called")
 
     # Empty ref -> full
-    assert chain.classify_push([], SHA_A, force=False, max_chain=5, is_ancestor=never_called) == PushDecision(
-        "full", None
-    )
+    assert chain.classify_push([], SHA_A, force=False, max_chain=5, is_ancestor=never_called) == PushFull(None)
 
     a = _bundle(SHA_A, offset_s=0)
     b = _bundle(SHA_B, base=SHA_A, offset_s=10)
     c = _bundle(SHA_C, base=SHA_B, offset_s=20)
 
     # No-op even with force or at max_chain, without calling is_ancestor
-    assert chain.classify_push([a], SHA_A, force=True, max_chain=1, is_ancestor=never_called) == PushDecision(
-        "noop", SHA_A
+    assert chain.classify_push([a], SHA_A, force=True, max_chain=1, is_ancestor=never_called) == PushNoop(
+        SHA_A
     )
-    assert chain.classify_push(
-        [a, b], SHA_B, force=False, max_chain=2, is_ancestor=never_called
-    ) == PushDecision("noop", SHA_B)
+    assert chain.classify_push([a, b], SHA_B, force=False, max_chain=2, is_ancestor=never_called) == PushNoop(
+        SHA_B
+    )
 
     # Force -> full without calling is_ancestor
-    assert chain.classify_push([a], SHA_B, force=True, max_chain=10, is_ancestor=never_called) == PushDecision(
-        "full", SHA_A
+    assert chain.classify_push([a], SHA_B, force=True, max_chain=10, is_ancestor=never_called) == PushFull(
+        SHA_A
     )
 
     # Non-fast-forward -> reject_non_ff (calls is_ancestor exactly once)
@@ -321,8 +313,8 @@ def test_classify_push_decisions() -> None:
         calls.append((anc, desc))
         return False
 
-    assert chain.classify_push([a], SHA_B, force=False, max_chain=10, is_ancestor=deny) == PushDecision(
-        "reject_non_ff", SHA_A
+    assert chain.classify_push([a], SHA_B, force=False, max_chain=10, is_ancestor=deny) == PushRejectNonFF(
+        SHA_A
     )
     assert calls == [(SHA_A, SHA_B)]
 
@@ -333,26 +325,22 @@ def test_classify_push_decisions() -> None:
         calls.append((anc, desc))
         return True
 
-    assert chain.classify_push([a], SHA_B, force=False, max_chain=10, is_ancestor=allow) == PushDecision(
-        "delta", SHA_A
-    )
+    assert chain.classify_push([a], SHA_B, force=False, max_chain=10, is_ancestor=allow) == PushDelta(SHA_A)
     assert calls == [(SHA_A, SHA_B)]
 
     # Off-chain garbage delta does NOT trigger gap reset
     off_chain_gap = _bundle(SHA_D, base=ORPHAN, offset_s=5)
     assert chain.classify_push(
         [a, b, off_chain_gap], SHA_C, force=False, max_chain=10, is_ancestor=allow
-    ) == PushDecision("delta", SHA_B)
+    ) == PushDelta(SHA_B)
 
     # Winner-chain gap -> full
     gapped = [_bundle(SHA_B, base=SHA_A, offset_s=10)]
-    assert chain.classify_push(gapped, SHA_C, force=False, max_chain=10, is_ancestor=allow) == PushDecision(
-        "full", SHA_B
-    )
+    assert chain.classify_push(gapped, SHA_C, force=False, max_chain=10, is_ancestor=allow) == PushFull(SHA_B)
 
     # Reaches chain limit -> full
-    assert chain.classify_push([a, b, c], SHA_D, force=False, max_chain=3, is_ancestor=allow) == PushDecision(
-        "full", SHA_C
+    assert chain.classify_push([a, b, c], SHA_D, force=False, max_chain=3, is_ancestor=allow) == PushFull(
+        SHA_C
     )
 
 

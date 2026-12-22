@@ -8,13 +8,9 @@ import pytest
 from google.api_core import exceptions as gcs_exceptions
 from google.auth.exceptions import GoogleAuthError
 from helpers import SHA_A, SHA_B, SHA_C, SHA_D, FakeBlob, FakeBucket, age_object, plant
+from helpers import fake_bucket as _fake_bucket
 
-from git_gcs import gcs
-
-
-def _fake_bucket(repo: gcs.Repo) -> FakeBucket:
-    assert isinstance(repo.bucket, FakeBucket)
-    return repo.bucket
+from git_gcs import gcs, workflows
 
 
 class _SingleBlobBucket(FakeBucket):
@@ -171,7 +167,7 @@ def test_list_ref_bundles_ignores_nested_ref(repo: gcs.Repo):
     repo.bucket.blob(f"my-repo/refs/heads/foo/{SHA_A}-{SHA_C}.bundle").upload_from_string("")
     repo.bucket.blob(f"my-repo/refs/heads/foo/bar/{SHA_B}.bundle").upload_from_string("")
 
-    gcs.delete_ref_guarded(repo, "refs/heads/foo", lock_ttl=60)
+    workflows.delete_ref(repo, "refs/heads/foo", lock_ttl=60)
 
     assert gcs.list_refs(repo) == {"refs/heads/foo/bar": SHA_B}
 
@@ -182,7 +178,7 @@ def test_delete_ref_removes_full_and_delta_bundles(repo):
     plant(repo, ref, SHA_B, base=SHA_A)
     plant(repo, ref, SHA_C, base=SHA_B)
 
-    gcs.delete_ref_guarded(repo, ref, lock_ttl=60)
+    workflows.delete_ref(repo, ref, lock_ttl=60)
 
     assert gcs.list_all_bundles(repo) == {}
 
@@ -250,7 +246,7 @@ def test_read_bundle_header_uses_range_read_and_falls_back_on_large_header(repo:
         (huge_key, 0, gcs.MAX_HEADER_BYTES - 1),
     ]
     assert bucket.downloads == []
-    bad = gcs.deep_check_bundles(repo, gcs.list_ref_bundles(repo, "refs/heads/huge"))
+    bad = workflows.deep_check_bundles(repo, gcs.list_ref_bundles(repo, "refs/heads/huge"))
     assert huge_key in bad
     assert "unreadable" in bad[huge_key]
 
@@ -490,8 +486,8 @@ def test_replace_bundles_locked_keeps_old_on_lock_loss(repo: gcs.Repo, tmp_path)
 
     bucket.on_upload = steal_lock
 
-    with pytest.raises(gcs.RefLockError):
-        gcs.replace_bundles_locked(repo, lock, ref, SHA_B, bundle_path, [old_key])
+    with pytest.raises(gcs.RefLockError, match=r"lock expired during upload \(ttl 60s\), keeping old bundles"):
+        gcs.replace_bundles_locked(repo, lock, ref, SHA_B, bundle_path, [old_key], ttl=60)
     assert bucket.has_key(old_key)
     assert bucket.has_key(repo.key(ref, f"{SHA_B}.bundle"))
 
@@ -552,85 +548,6 @@ def test_download_and_delete_blobs_multi_item_and_partial_failure(repo: gcs.Repo
     bucket.on_delete = None
     gcs.delete_blobs(repo, [*keys, missing_key])
     assert gcs.list_all_bundles(repo) == {}
-
-
-def test_deep_check_bundles_uses_cache_and_checks_uncached(repo: gcs.Repo):
-    bucket = _fake_bucket(repo)
-    ref = "refs/heads/main"
-    good_key = repo.key(ref, f"{SHA_A}.bundle")
-    bad_key = repo.key(ref, f"{SHA_B}.bundle")
-    bucket.blob(good_key).upload_from_string(f"# v2 git bundle\n{SHA_A} {ref}\n\nPACK".encode())
-    bucket.blob(bad_key).upload_from_string(b"")
-    bundles = gcs.list_ref_bundles(repo, ref)
-
-    cache: dict[tuple[str, datetime], str | None] = {}
-    bucket.clear_records()
-    bad = gcs.deep_check_bundles(repo, bundles, cached=cache)
-    assert bad_key in bad
-    assert good_key not in bad
-    assert len(cache) == 2
-    assert len(bucket.range_reads) == 2
-
-    bucket.clear_records()
-    bad_cached = gcs.deep_check_bundles(repo, bundles, cached=cache)
-    assert bad_cached == bad
-    assert bucket.range_reads == []
-
-
-def test_deep_check_bundles_storage_error_and_auth_error(repo: gcs.Repo):
-    bucket = _fake_bucket(repo)
-    ref = "refs/heads/main"
-    key = repo.key(ref, f"{SHA_A}.bundle")
-    bucket.blob(key).upload_from_string(f"# v2 git bundle\n{SHA_A} {ref}\n\nPACK".encode())
-    bundles = gcs.list_ref_bundles(repo, ref)
-
-    def fail_storage(blob_key: str) -> None:
-        raise gcs_exceptions.ServiceUnavailable("backend timeout")
-
-    bucket.on_download = fail_storage
-    bad = gcs.deep_check_bundles(repo, bundles)
-    assert key in bad
-    assert bad[key] == "unreadable (503 backend timeout)"
-
-    def fail_auth(blob_key: str) -> None:
-        raise GoogleAuthError("invalid credentials")
-
-    bucket.on_download = fail_auth
-    with pytest.raises(gcs.AuthError, match="invalid credentials"):
-        gcs.deep_check_bundles(repo, bundles)
-
-
-def test_delete_ref_guarded_enforces_protection_and_existence(repo: gcs.Repo):
-    with pytest.raises(gcs.RefNotFoundError):
-        gcs.delete_ref_guarded(repo, "refs/heads/missing", lock_ttl=60, require_exists=True)
-
-    plant(repo, "refs/heads/main", SHA_A)
-    gcs.protect_ref(repo, "refs/heads/main")
-    with pytest.raises(gcs.ProtectedRefError):
-        gcs.delete_ref_guarded(repo, "refs/heads/main", lock_ttl=60)
-
-
-def test_delete_ref_guarded_raises_on_lock_loss_before_delete(repo: gcs.Repo):
-    bucket = _fake_bucket(repo)
-    ref = "refs/heads/main"
-    bundle_key = plant(repo, ref, SHA_A)
-    thief_lock: list[gcs.Lock] = []
-
-    def steal_during_list(prefix: str | None) -> None:
-        if prefix == repo.key(ref) + "/":
-            bucket.on_list = None
-            age_object(repo, repo.key(ref, gcs.LOCK_NAME), 120)
-            stolen = gcs.acquire_lock(repo, ref, ttl=60)
-            assert stolen is not None
-            thief_lock.append(stolen)
-
-    bucket.on_list = steal_during_list
-    with pytest.raises(gcs.RefLockError):
-        gcs.delete_ref_guarded(repo, ref, lock_ttl=60)
-
-    assert bucket.has_key(bundle_key)
-    assert len(thief_lock) == 1
-    assert gcs.holds_lock(repo, thief_lock[0])
 
 
 def test_snapshot_repo_lock_info_malformed_and_edge_cases(repo: gcs.Repo):

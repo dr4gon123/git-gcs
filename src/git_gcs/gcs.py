@@ -28,8 +28,7 @@ from google.api_core import exceptions as gcs_exceptions
 from google.auth.exceptions import GoogleAuthError
 from google.cloud import storage
 
-from git_gcs import chain
-from git_gcs.chain import SHA_RE, Bundle, header_mismatch, parse_bundle_header
+from git_gcs.chain import SHA_RE, Bundle, parse_bundle_header
 
 logger = logging.getLogger(__name__)
 
@@ -198,10 +197,6 @@ class LockInfo:
     def key(self) -> str:
         return self.lock.key
 
-    @property
-    def generation(self) -> int:
-        return self.lock.generation
-
 
 @dataclass(frozen=True)
 class RepoSnapshot:
@@ -364,6 +359,8 @@ def list_ref_bundles(repo: Repo, ref: str) -> list[Bundle]:
 
 
 def list_refs(repo: Repo) -> dict[str, str]:
+    from git_gcs import chain
+
     return chain.head_refs(list_all_bundles(repo))
 
 
@@ -436,7 +433,7 @@ def download_blob(repo: Repo, key: str, local_path: Path) -> None:
     logger.debug("downloaded %s", key)
 
 
-def _run_bounded[T, R](fn: Callable[[T], R], items: Sequence[T]) -> list[R]:
+def run_bounded[T, R](fn: Callable[[T], R], items: Sequence[T]) -> list[R]:
     if len(items) <= 1:
         return [fn(item) for item in items]
     with ThreadPoolExecutor(max_workers=min(_MAX_WORKERS, len(items))) as pool:
@@ -445,7 +442,7 @@ def _run_bounded[T, R](fn: Callable[[T], R], items: Sequence[T]) -> list[R]:
 
 def download_blobs(repo: Repo, items: Sequence[tuple[str, Path]]) -> None:
     """Download `(key, local_path)` pairs using a bounded thread pool when multiple blobs are needed."""
-    _run_bounded(lambda item: download_blob(repo, item[0], item[1]), items)
+    run_bounded(lambda item: download_blob(repo, item[0], item[1]), items)
 
 
 def delete_blob(repo: Repo, key: str) -> None:
@@ -456,7 +453,7 @@ def delete_blob(repo: Repo, key: str) -> None:
 
 def delete_blobs(repo: Repo, keys: Sequence[str]) -> None:
     """Delete multiple blob keys using a bounded thread pool."""
-    _run_bounded(lambda k: delete_blob(repo, k), keys)
+    run_bounded(lambda k: delete_blob(repo, k), keys)
 
 
 def delete_blobs_locked(repo: Repo, lock: Lock, keys: Sequence[str]) -> None:
@@ -477,11 +474,13 @@ def replace_bundles_locked(
     old_keys: Sequence[str],
     *,
     base: str | None = None,
+    ttl: int | None = None,
 ) -> str:
     """Upload a bundle and delete superseded keys only if `lock` is still held."""
     new_key = upload_bundle(repo, ref, sha, local_path, base=base)
     if not holds_lock(repo, lock):
-        raise RefLockError(f"lock expired during upload of {ref}, keeping old bundles")
+        detail = f" (ttl {ttl}s)" if ttl is not None else ""
+        raise RefLockError(f"lock expired during upload{detail}, keeping old bundles")
     delete_blobs(repo, [k for k in old_keys if k != new_key])
     return new_key
 
@@ -509,19 +508,6 @@ def read_bundle_header(repo: Repo, key: str) -> tuple[list[str], list[str]]:
     if len(chunk) >= MAX_HEADER_BYTES and not _has_header_terminator(chunk):
         raise ValueError(f"bundle header exceeds {MAX_HEADER_BYTES} bytes without terminator")
     return parse_bundle_header(chunk)
-
-
-def delete_ref_guarded(repo: Repo, ref: str, lock_ttl: int, *, require_exists: bool = False) -> None:
-    """Delete a ref under its Ref lock, enforcing Protected ref and lock-ownership checks."""
-    with ref_lock(repo, ref, lock_ttl) as lock:
-        if is_protected(repo, ref):
-            raise ProtectedRefError(f"ref '{ref}' is protected")
-        bundles = list_ref_bundles(repo, ref)
-        if require_exists and not bundles:
-            raise RefNotFoundError(f"ref '{ref}' not found on remote")
-        delete_blobs_locked(repo, lock, [b.key for b in bundles])
-        clear_head_locked(repo, lock, ref)
-    logger.debug("deleted ref %s", ref)
 
 
 def _create_lock_blob(blob: BlobLike, key: str, payload: str) -> Lock:
@@ -626,39 +612,3 @@ def protect_ref(repo: Repo, ref: str) -> None:
 
 def unprotect_ref(repo: Repo, ref: str) -> None:
     delete_blob(repo, repo.key(ref, PROTECTED_NAME))
-
-
-def _check_bundle_header(repo: Repo, bundle: Bundle) -> str | None:
-    try:
-        prereqs, ref_shas = read_bundle_header(repo, bundle.key)
-    except AuthError:
-        raise
-    except (StorageError, ValueError) as ex:
-        return f"unreadable ({ex})"
-    return header_mismatch(bundle, prereqs, ref_shas)
-
-
-def deep_check_bundles(
-    repo: Repo,
-    bundles: Sequence[Bundle],
-    *,
-    cached: dict[tuple[str, datetime], str | None] | None = None,
-) -> dict[str, str]:
-    """Return key -> mismatch reason for every bundle whose header contradicts its key."""
-    bad: dict[str, str] = {}
-    to_check: list[Bundle] = []
-    for bundle in bundles:
-        cache_key = (bundle.key, bundle.updated)
-        if cached is not None and cache_key in cached:
-            reason = cached[cache_key]
-            if reason is not None:
-                bad[bundle.key] = reason
-        else:
-            to_check.append(bundle)
-    results = _run_bounded(lambda bundle: _check_bundle_header(repo, bundle), to_check)
-    for bundle, reason in zip(to_check, results, strict=True):
-        if cached is not None:
-            cached[(bundle.key, bundle.updated)] = reason
-        if reason is not None:
-            bad[bundle.key] = reason
-    return bad

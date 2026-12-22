@@ -34,28 +34,59 @@ class ChainHealth:
     chain: list[Bundle] = field(default_factory=list)  # the winner's chain, oldest first
     extra: list[Bundle] = field(default_factory=list)  # bundles --repair deletes
     heads_count: int = 0
+    gap_base: str | None = None
 
 
 @dataclass(frozen=True)
-class PushDecision:
-    """Pure push classification for one ref."""
+class PushNoop:
+    head: str
 
-    action: Literal["noop", "reject_non_ff", "full", "delta"]
+
+@dataclass(frozen=True)
+class PushRejectNonFF:
+    head: str
+
+
+@dataclass(frozen=True)
+class PushFull:
     head: str | None
 
 
 @dataclass(frozen=True)
-class CompactionPlan:
-    """Pure compaction plan for one ref's bundles."""
+class PushDelta:
+    head: str
 
-    status: Literal["compact", "already_compact", "no_head", "fork"]
-    head: Bundle | None = None
-    heads_count: int = 0
-    deletes: list[Bundle] = field(default_factory=list)
+
+type PushDecision = PushNoop | PushRejectNonFF | PushFull | PushDelta
+
+
+@dataclass(frozen=True)
+class CompactNoHead:
+    pass
+
+
+@dataclass(frozen=True)
+class CompactFork:
+    head: Bundle
+    heads_count: int
+
+
+@dataclass(frozen=True)
+class CompactAlready:
+    head: Bundle
+
+
+@dataclass(frozen=True)
+class CompactReady:
+    head: Bundle
+    deletes: list[Bundle]
 
     @property
     def delete_bytes(self) -> int:
         return sum(b.size for b in self.deletes)
+
+
+type CompactionPlan = CompactNoHead | CompactFork | CompactAlready | CompactReady
 
 
 def _pick_newest(bundles: list[Bundle]) -> Bundle:
@@ -165,7 +196,7 @@ def chain_health(bundles: list[Bundle], deep_bad: dict[str, str] | None = None) 
     if heads_count > 1:
         return ChainHealth("fork", winner, chain, off_winner, heads_count=heads_count)
     if chain[0].kind == "delta":  # the walk stopped at a missing base: fetching fails mid-walk
-        return ChainHealth("gap", winner, chain, off_winner, heads_count=heads_count)
+        return ChainHealth("gap", winner, chain, off_winner, heads_count=heads_count, gap_base=chain[0].base)
     if not deep_bad and not garbage:
         return ChainHealth("healthy", winner, chain, heads_count=heads_count)
     if not deep_bad and _links_are_covered(effective, winner.sha, garbage):
@@ -192,17 +223,17 @@ def classify_push(
 ) -> PushDecision:
     """Classify a push of `sha` onto a ref's bundles without touching GCS or local git."""
     head = winner.sha if (winner := pick_head(bundles)) else None
-    if head == sha:
-        return PushDecision("noop", head)
     if head is None:
-        return PushDecision("full", None)
+        return PushFull(None)
+    if head == sha:
+        return PushNoop(head)
     if force:
-        return PushDecision("full", head)
+        return PushFull(head)
     if not is_ancestor(head, sha):
-        return PushDecision("reject_non_ff", head)
+        return PushRejectNonFF(head)
     if has_winner_gap(bundles) or reaches_chain_limit(bundles, max_chain):
-        return PushDecision("full", head)
-    return PushDecision("delta", head)
+        return PushFull(head)
+    return PushDelta(head)
 
 
 def parse_bundle_header(raw: bytes) -> tuple[list[str], list[str]]:
@@ -261,14 +292,14 @@ def plan_compaction(bundles: list[Bundle]) -> CompactionPlan:
     """Plan compaction for one ref without touching GCS or local git."""
     head = pick_head(bundles)
     if head is None:
-        return CompactionPlan(status="no_head")
+        return CompactNoHead()
     heads = {b.sha for b in head_bundles(bundles)}
     if len(heads) > 1:
-        return CompactionPlan(status="fork", head=head, heads_count=len(heads))
+        return CompactFork(head=head, heads_count=len(heads))
     deletes = compaction_deletes(bundles, head.sha)
     if not deletes:
-        return CompactionPlan(status="already_compact", head=head, heads_count=1)
-    return CompactionPlan(status="compact", head=head, heads_count=1, deletes=deletes)
+        return CompactAlready(head=head)
+    return CompactReady(head=head, deletes=deletes)
 
 
 def reaches_chain_limit(bundles: list[Bundle], max_chain: int) -> bool:

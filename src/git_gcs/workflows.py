@@ -2,6 +2,7 @@
 
 import logging
 import tempfile
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -10,6 +11,8 @@ from git_gcs import chain, gcs
 from git_gcs.chain import Bundle, ChainHealth
 from git_gcs.infra import Config
 from git_gcs.local_git import BundleApplyError, GitError, LocalGit
+
+type _HeaderCache = dict[tuple[str, datetime], str | None]
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +38,6 @@ class DoctorReport:
     head: str | None
     ref_reports: list[RefReport]
     stale_locks: list[gcs.LockInfo]
-    deep_cache: dict[tuple[str, datetime], str | None] = field(default_factory=dict)
 
     @property
     def refs(self) -> dict[str, str]:
@@ -211,6 +213,13 @@ def fetch_ref(
             raise _broken_chain_error(ref, ex.sha, uri) from ex
 
 
+def fetch_batch(repo: gcs.Repo, local: LocalGit, items: Sequence[tuple[str, str]], uri: str) -> None:
+    """Fetch multiple `(ref, sha)` pairs using a single bundle listing."""
+    bundles = gcs.list_all_bundles(repo)
+    for ref, sha in items:
+        fetch_ref(repo, local, ref, sha, bundles.get(ref, []), uri)
+
+
 def push_ref(
     repo: gcs.Repo,
     local: LocalGit,
@@ -223,6 +232,14 @@ def push_ref(
     """Push `src` onto remote ref `dst`, classifying pre-lock for full bundling and re-checking under lock."""
     sha = local.rev_parse(src)
     logger.debug("pushing %s -> %s (%s)", src, dst, sha)
+    ancestry_cache: dict[tuple[str, str], bool] = {}
+
+    def _is_ancestor(ancestor: str, descendant: str) -> bool:
+        pair = (ancestor, descendant)
+        if pair not in ancestry_cache:
+            ancestry_cache[pair] = local.is_ancestor(ancestor, descendant)
+        return ancestry_cache[pair]
+
     with tempfile.TemporaryDirectory() as tmpdir_name:
         tmpdir = Path(tmpdir_name)
         full_path = tmpdir / f"{sha}.bundle"
@@ -232,10 +249,10 @@ def push_ref(
             sha,
             force=force,
             max_chain=conf.max_chain,
-            is_ancestor=local.is_ancestor,
+            is_ancestor=_is_ancestor,
         )
         full: Path | None = None
-        if pre_decision.action == "full" and not (force and gcs.is_protected(repo, dst)):
+        if isinstance(pre_decision, chain.PushFull) and not (force and gcs.is_protected(repo, dst)):
             full = local.create_full_bundle(sha, full_path)
 
         with gcs.ref_lock(repo, dst, conf.lock_ttl) as lock:
@@ -251,56 +268,101 @@ def push_ref(
                 sha,
                 force=force,
                 max_chain=conf.max_chain,
-                is_ancestor=local.is_ancestor,
+                is_ancestor=_is_ancestor,
             )
-            match decision.action:
-                case "noop":
+            match decision:
+                case chain.PushNoop():
                     gcs.ensure_head(repo, dst)
                     return
-                case "reject_non_ff":
+                case chain.PushRejectNonFF():
                     raise PushRejectedError("non-fast-forward update, use --force to override")
-                case "full":
+                case chain.PushFull():
                     if full is None:
                         full = local.create_full_bundle(sha, full_path)
-                    gcs.replace_bundles_locked(repo, lock, dst, sha, full, [b.key for b in dst_bundles])
-                case "delta":
-                    if decision.head is None:
-                        raise PushRejectedError(f"missing base head for delta push to {dst}")
-                    delta = local.create_delta_bundle(
-                        decision.head, sha, tmpdir / f"{decision.head}-{sha}.bundle"
+                    gcs.replace_bundles_locked(
+                        repo,
+                        lock,
+                        dst,
+                        sha,
+                        full,
+                        [b.key for b in dst_bundles],
+                        ttl=conf.lock_ttl,
                     )
-                    gcs.replace_bundles_locked(repo, lock, dst, sha, delta, (), base=decision.head)
+                case chain.PushDelta(head=head):
+                    delta = local.create_delta_bundle(head, sha, tmpdir / f"{head}-{sha}.bundle")
+                    gcs.replace_bundles_locked(
+                        repo,
+                        lock,
+                        dst,
+                        sha,
+                        delta,
+                        (),
+                        base=head,
+                        ttl=conf.lock_ttl,
+                    )
             gcs.ensure_head(repo, dst)
 
 
 def delete_ref(repo: gcs.Repo, ref: str, lock_ttl: int, *, require_exists: bool = False) -> None:
-    gcs.delete_ref_guarded(repo, ref, lock_ttl, require_exists=require_exists)
-
-
-def protect_ref(repo: gcs.Repo, ref: str) -> None:
-    gcs.protect_ref(repo, ref)
-
-
-def unprotect_ref(repo: gcs.Repo, ref: str) -> None:
-    gcs.unprotect_ref(repo, ref)
-
-
-def set_head(repo: gcs.Repo, ref: str) -> None:
-    gcs.set_head(repo, ref)
+    """Delete a ref under its Ref lock, enforcing Protected ref and lock-ownership checks."""
+    with gcs.ref_lock(repo, ref, lock_ttl) as lock:
+        if gcs.is_protected(repo, ref):
+            raise gcs.ProtectedRefError(f"ref '{ref}' is protected")
+        bundles = gcs.list_ref_bundles(repo, ref)
+        if require_exists and not bundles:
+            raise gcs.RefNotFoundError(f"ref '{ref}' not found on remote")
+        gcs.delete_blobs_locked(repo, lock, [b.key for b in bundles])
+        gcs.clear_head_locked(repo, lock, ref)
+    logger.debug("deleted ref %s", ref)
 
 
 def list_remote_refs(repo: gcs.Repo) -> tuple[dict[str, str], str | None]:
     return gcs.list_refs(repo), gcs.get_head(repo)
 
 
-def inspect_repo(repo: gcs.Repo, lock_ttl: int, *, deep: bool = False) -> DoctorReport:
-    """Single-pass repository inspection for `git-gcs doctor`."""
+def _check_bundle_header(repo: gcs.Repo, bundle: Bundle) -> str | None:
+    try:
+        prereqs, ref_shas = gcs.read_bundle_header(repo, bundle.key)
+    except gcs.AuthError:
+        raise
+    except (gcs.StorageError, ValueError) as ex:
+        return f"unreadable ({ex})"
+    return chain.header_mismatch(bundle, prereqs, ref_shas)
+
+
+def deep_check_bundles(
+    repo: gcs.Repo,
+    bundles: Sequence[Bundle],
+    *,
+    cached: _HeaderCache | None = None,
+) -> dict[str, str]:
+    """Return key -> mismatch reason for every bundle whose header contradicts its key."""
+    bad: dict[str, str] = {}
+    to_check: list[Bundle] = []
+    for bundle in bundles:
+        cache_key = (bundle.key, bundle.updated)
+        if cached is not None and cache_key in cached:
+            reason = cached[cache_key]
+            if reason is not None:
+                bad[bundle.key] = reason
+        else:
+            to_check.append(bundle)
+    results = gcs.run_bounded(lambda bundle: _check_bundle_header(repo, bundle), to_check)
+    for bundle, reason in zip(to_check, results, strict=True):
+        if cached is not None:
+            cached[(bundle.key, bundle.updated)] = reason
+        if reason is not None:
+            bad[bundle.key] = reason
+    return bad
+
+
+def _inspect_repo(repo: gcs.Repo, lock_ttl: int, *, deep: bool = False) -> tuple[DoctorReport, _HeaderCache]:
     snapshot = gcs.snapshot_repo(repo)
     head = gcs.get_head(repo)
-    deep_cache: dict[tuple[str, datetime], str | None] = {}
+    deep_cache: _HeaderCache = {}
     if deep:
         all_bundles = [b for bundles in snapshot.bundles.values() for b in bundles]
-        all_bad = gcs.deep_check_bundles(repo, all_bundles, cached=deep_cache)
+        all_bad = deep_check_bundles(repo, all_bundles, cached=deep_cache)
     else:
         all_bad = {}
     ref_reports: list[RefReport] = []
@@ -316,12 +378,13 @@ def inspect_repo(repo: gcs.Repo, lock_ttl: int, *, deep: bool = False) -> Doctor
             )
         )
     stale_locks = [lock for lock in snapshot.locks if lock.age > lock_ttl]
-    return DoctorReport(
-        head=head,
-        ref_reports=ref_reports,
-        stale_locks=stale_locks,
-        deep_cache=deep_cache,
-    )
+    return DoctorReport(head=head, ref_reports=ref_reports, stale_locks=stale_locks), deep_cache
+
+
+def inspect_repo(repo: gcs.Repo, lock_ttl: int, *, deep: bool = False) -> DoctorReport:
+    """Single-pass repository inspection for `git-gcs doctor`."""
+    report, _ = _inspect_repo(repo, lock_ttl, deep=deep)
+    return report
 
 
 def repair_ref(
@@ -330,13 +393,13 @@ def repair_ref(
     lock_ttl: int,
     *,
     deep: bool = False,
-    deep_cache: dict[tuple[str, datetime], str | None] | None = None,
+    _deep_cache: _HeaderCache | None = None,
 ) -> RepairOutcome:
     """Repair one ref to one healthy minimal chain under its Ref lock."""
     try:
         with gcs.ref_lock(repo, ref, lock_ttl) as lock:
             fresh = gcs.list_ref_bundles(repo, ref)
-            bad = gcs.deep_check_bundles(repo, fresh, cached=deep_cache) if deep else {}
+            bad = deep_check_bundles(repo, fresh, cached=_deep_cache) if deep else {}
             health = chain.chain_health(fresh, bad)
             deleted_keys = [b.key for b in health.extra]
             if deleted_keys:
@@ -362,17 +425,17 @@ def run_doctor(
     deep: bool = False,
 ) -> DoctorRun:
     """Inspect the repository, optionally repairing unhealthy refs and clearing stale locks."""
-    report = inspect_repo(repo, lock_ttl, deep=deep)
+    report, deep_cache = _inspect_repo(repo, lock_ttl, deep=deep)
     repairs: dict[str, RepairOutcome] = {}
     if repair:
         for ref_report in report.ref_reports:
-            if ref_report.health.state != "healthy" or ref_report.deep_bad:
+            if ref_report.health.state != "healthy":
                 repairs[ref_report.ref] = repair_ref(
                     repo,
                     ref_report.ref,
                     lock_ttl,
                     deep=deep,
-                    deep_cache=report.deep_cache,
+                    _deep_cache=deep_cache,
                 )
     cleared_locks: list[LockClearResult] = []
     if clear_locks:
@@ -392,28 +455,20 @@ def compact_ref(
 ) -> CompactOutcome:
     """Collapse one ref's chain into a single full bundle of its head; never moves a head."""
     plan = chain.plan_compaction(bundles)
-    match plan.status:
-        case "no_head":
+    match plan:
+        case chain.CompactNoHead():
             return NoHead(ref=ref)
-        case "fork":
-            return ForkSkipped(
-                ref=ref,
-                head_sha=plan.head.sha if plan.head else None,
-                heads_count=plan.heads_count,
-            )
-        case "already_compact":
-            if plan.head is None:
-                return NoHead(ref=ref)
-            return AlreadyCompact(ref=ref, head_sha=plan.head.sha, bundles=bundles)
-        case "compact":
-            if plan.head is None:
-                return NoHead(ref=ref)
-            head = plan.head
+        case chain.CompactFork(head=fork_head, heads_count=heads_count):
+            return ForkSkipped(ref=ref, head_sha=fork_head.sha, heads_count=heads_count)
+        case chain.CompactAlready(head=already_head):
+            return AlreadyCompact(ref=ref, head_sha=already_head.sha, bundles=bundles)
+        case chain.CompactReady(head=head, deletes=deletes):
+            pass
 
     if not local.has_object(head.sha):
         return MissingLocally(ref=ref, head_sha=head.sha)
     if dry_run:
-        return CompactDryRun(ref=ref, head_sha=head.sha, chain_bundles=bundles, deletes=plan.deletes)
+        return CompactDryRun(ref=ref, head_sha=head.sha, chain_bundles=bundles, deletes=deletes)
 
     try:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -431,7 +486,15 @@ def compact_ref(
                 if not deletes:
                     return AlreadyCompact(ref=ref, head_sha=head.sha, bundles=fresh)
                 try:
-                    gcs.replace_bundles_locked(repo, lock, ref, head.sha, path, [b.key for b in deletes])
+                    gcs.replace_bundles_locked(
+                        repo,
+                        lock,
+                        ref,
+                        head.sha,
+                        path,
+                        [b.key for b in deletes],
+                        ttl=lock_ttl,
+                    )
                 except gcs.RefLockError:
                     return CompactLockLost(ref=ref, head_sha=head.sha)
                 return Compacted(ref=ref, head_sha=head.sha, deletes=deletes)

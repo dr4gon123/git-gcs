@@ -3,29 +3,25 @@ from pathlib import Path
 
 import pytest
 from google.api_core import exceptions as gcs_exceptions
+from google.auth.exceptions import GoogleAuthError
 from helpers import (
     ORPHAN,
     SHA_A,
     SHA_B,
     SHA_C,
     SHA_D,
-    FakeBucket,
     age_object,
     commit,
     plant,
     run_git,
     upload_chain,
 )
+from helpers import fake_bucket as _fake_bucket
 
 from git_gcs import gcs, workflows
 from git_gcs.chain import Bundle
 from git_gcs.infra import Config
 from git_gcs.local_git import GitError, LocalGit
-
-
-def _fake_bucket(repo: gcs.Repo) -> FakeBucket:
-    assert isinstance(repo.bucket, FakeBucket)
-    return repo.bucket
 
 
 def _valid_full_header(sha: str, ref: str = "refs/heads/main") -> bytes:
@@ -47,8 +43,8 @@ def test_inspect_repo_basic_and_stale_locks(repo: gcs.Repo) -> None:
     plant(repo, "refs/heads/main", SHA_A)
     plant(repo, "refs/heads/main", SHA_B, base=SHA_A)
     plant(repo, "refs/heads/other", SHA_C)
-    workflows.protect_ref(repo, "refs/heads/main")
-    workflows.set_head(repo, "refs/heads/main")
+    gcs.protect_ref(repo, "refs/heads/main")
+    gcs.set_head(repo, "refs/heads/main")
 
     stale = gcs.acquire_lock(repo, "refs/heads/main", ttl=60)
     assert stale is not None
@@ -66,7 +62,6 @@ def test_inspect_repo_basic_and_stale_locks(repo: gcs.Repo) -> None:
     assert report.ref_reports[0].health.heads_count == 1
     assert report.ref_reports[1].protected is False
     assert [lock.key for lock in report.stale_locks] == [stale.key]
-    assert report.deep_cache == {}
 
 
 def test_inspect_repo_deep_batches_once_and_reports_effective_heads_count(
@@ -82,7 +77,7 @@ def test_inspect_repo_deep_batches_once_and_reports_effective_heads_count(
     bad_two_key = _upload_header(repo, ref_two, SHA_D, b"")
 
     calls: list[list[str]] = []
-    real_deep_check = gcs.deep_check_bundles
+    real_deep_check = workflows.deep_check_bundles
 
     def spy_deep_check(
         r: gcs.Repo,
@@ -93,7 +88,7 @@ def test_inspect_repo_deep_batches_once_and_reports_effective_heads_count(
         calls.append([b.key for b in bundles])
         return real_deep_check(r, bundles, cached=cached)
 
-    monkeypatch.setattr(gcs, "deep_check_bundles", spy_deep_check)
+    monkeypatch.setattr(workflows, "deep_check_bundles", spy_deep_check)
 
     report = workflows.inspect_repo(repo, lock_ttl=60, deep=True)
 
@@ -414,12 +409,12 @@ def test_push_ref_variants(
     assert full_calls == []
 
     # Protected force push rejected BEFORE building full bundle
-    workflows.protect_ref(repo, ref)
+    gcs.protect_ref(repo, ref)
     c3 = commit(work_dir, "c3")
     with pytest.raises(workflows.PushRejectedError, match="protected"):
         workflows.push_ref(repo, local, conf, "main", ref, force=True)
     assert full_calls == []
-    workflows.unprotect_ref(repo, ref)
+    gcs.unprotect_ref(repo, ref)
 
     # Off-chain garbage stays delta (does NOT trigger full)
     plant(repo, ref, SHA_D, base=ORPHAN)
@@ -522,3 +517,150 @@ def test_fetch_ref_error_mapping_and_happy_path(repo: gcs.Repo, work_dir: Path, 
     # Happy path fetches and applies chain
     workflows.fetch_ref(repo, dst_local, ref, shas[1], bundles, uri)
     assert dst_local.has_object(shas[1])
+
+
+def test_deep_check_bundles_uses_cache_and_checks_uncached(repo: gcs.Repo) -> None:
+    bucket = _fake_bucket(repo)
+    ref = "refs/heads/main"
+    good_key = repo.key(ref, f"{SHA_A}.bundle")
+    bad_key = repo.key(ref, f"{SHA_B}.bundle")
+    bucket.blob(good_key).upload_from_string(_valid_full_header(SHA_A, ref))
+    bucket.blob(bad_key).upload_from_string(b"")
+    bundles = gcs.list_ref_bundles(repo, ref)
+
+    cache: dict[tuple[str, datetime], str | None] = {}
+    bucket.clear_records()
+    bad = workflows.deep_check_bundles(repo, bundles, cached=cache)
+    assert bad_key in bad
+    assert good_key not in bad
+    assert len(cache) == 2
+    assert len(bucket.range_reads) == 2
+
+    bucket.clear_records()
+    bad_cached = workflows.deep_check_bundles(repo, bundles, cached=cache)
+    assert bad_cached == bad
+    assert bucket.range_reads == []
+
+
+def test_deep_check_bundles_storage_error_and_auth_error(repo: gcs.Repo) -> None:
+    bucket = _fake_bucket(repo)
+    ref = "refs/heads/main"
+    key = repo.key(ref, f"{SHA_A}.bundle")
+    bucket.blob(key).upload_from_string(_valid_full_header(SHA_A, ref))
+    bundles = gcs.list_ref_bundles(repo, ref)
+
+    def fail_storage(blob_key: str) -> None:
+        del blob_key
+        raise gcs_exceptions.ServiceUnavailable("backend timeout")
+
+    bucket.on_download = fail_storage
+    bad = workflows.deep_check_bundles(repo, bundles)
+    assert key in bad
+    assert bad[key] == "unreadable (503 backend timeout)"
+
+    def fail_auth(blob_key: str) -> None:
+        del blob_key
+        raise GoogleAuthError("invalid credentials")
+
+    bucket.on_download = fail_auth
+    with pytest.raises(gcs.AuthError, match="invalid credentials"):
+        workflows.deep_check_bundles(repo, bundles)
+
+
+def test_delete_ref_enforces_protection_and_existence(repo: gcs.Repo) -> None:
+    with pytest.raises(gcs.RefNotFoundError):
+        workflows.delete_ref(repo, "refs/heads/missing", lock_ttl=60, require_exists=True)
+
+    plant(repo, "refs/heads/main", SHA_A)
+    gcs.protect_ref(repo, "refs/heads/main")
+    with pytest.raises(gcs.ProtectedRefError):
+        workflows.delete_ref(repo, "refs/heads/main", lock_ttl=60)
+
+
+def test_delete_ref_raises_on_lock_loss_before_delete(repo: gcs.Repo) -> None:
+    bucket = _fake_bucket(repo)
+    ref = "refs/heads/main"
+    bundle_key = plant(repo, ref, SHA_A)
+    thief_lock: list[gcs.Lock] = []
+
+    def steal_during_list(prefix: str | None) -> None:
+        if prefix == repo.key(ref) + "/":
+            bucket.on_list = None
+            age_object(repo, repo.key(ref, gcs.LOCK_NAME), 120)
+            stolen = gcs.acquire_lock(repo, ref, ttl=60)
+            assert stolen is not None
+            thief_lock.append(stolen)
+
+    bucket.on_list = steal_during_list
+    with pytest.raises(gcs.RefLockError):
+        workflows.delete_ref(repo, ref, lock_ttl=60)
+
+    assert bucket.has_key(bundle_key)
+    assert len(thief_lock) == 1
+    assert gcs.holds_lock(repo, thief_lock[0])
+
+
+def test_push_ref_memoizes_is_ancestor_and_reports_ttl_on_lock_loss(
+    repo: gcs.Repo,
+    conf: Config,
+    work_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    local = LocalGit(work_dir)
+    ref = "refs/heads/main"
+    commit(work_dir, "c1")
+    workflows.push_ref(repo, local, conf, "main", ref, force=False)
+
+    # Fast-forward push (and auto-compaction push) must call is_ancestor at most once when head is unchanged
+    ancestor_calls: list[tuple[str, str]] = []
+    real_is_ancestor = local.is_ancestor
+
+    def spy_is_ancestor(anc: str, desc: str) -> bool:
+        ancestor_calls.append((anc, desc))
+        return real_is_ancestor(anc, desc)
+
+    monkeypatch.setattr(local, "is_ancestor", spy_is_ancestor)
+    c2 = commit(work_dir, "c2")
+    workflows.push_ref(repo, local, conf, "main", ref, force=False)
+    assert len(ancestor_calls) == 1
+
+    ancestor_calls.clear()
+    commit(work_dir, "c3")
+    tight_conf = Config(verbose=False, lock_ttl=45, max_chain=2)
+    workflows.push_ref(repo, local, tight_conf, "main", ref, force=False)
+    assert len(ancestor_calls) == 1
+
+    # Lock loss during upload includes exact "(ttl Ns)" per spec §3 step 7
+    bucket = _fake_bucket(repo)
+    c4 = commit(work_dir, "c4")
+
+    def steal_lock(key: str) -> None:
+        if key.endswith(f"{c4}.bundle"):
+            age_object(repo, repo.key(ref, gcs.LOCK_NAME), 120)
+            assert gcs.acquire_lock(repo, ref, ttl=45) is not None
+
+    bucket.on_upload = steal_lock
+    with pytest.raises(gcs.RefLockError, match=r"lock expired during upload \(ttl 45s\), keeping old bundles"):
+        workflows.push_ref(repo, local, tight_conf, "main", ref, force=False)
+    assert c2 != c4
+
+
+def test_fetch_batch_lists_bundles_once(repo: gcs.Repo, conf: Config, work_dir: Path, clone_dir: Path) -> None:
+    src_local = LocalGit(work_dir)
+    dst_local = LocalGit(clone_dir)
+    sha_a = commit(work_dir, "a")
+    workflows.push_ref(repo, src_local, conf, "main", "refs/heads/a", force=False)
+    sha_b = commit(work_dir, "b")
+    workflows.push_ref(repo, src_local, conf, "main", "refs/heads/b", force=False)
+
+    bucket = _fake_bucket(repo)
+    bucket.clear_records()
+    workflows.fetch_batch(
+        repo,
+        dst_local,
+        [("refs/heads/a", sha_a), ("refs/heads/b", sha_b)],
+        "gcs://my-bucket/my-repo",
+    )
+    assert bucket.list_calls == 1
+    assert dst_local.has_object(sha_a)
+    assert dst_local.has_object(sha_b)

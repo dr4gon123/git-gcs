@@ -431,7 +431,7 @@ make fmt        # ruff format + ruff check --fix
 make lint       # ruff check + ruff format --check
 make typecheck  # basedpyright typecheck
 make test       # pytest, integration tests are skipped
-make dist       # lint, typecheck, test and build sdist + wheel
+make dist       # lint, typecheck, test, build, and packaging checks
 ```
 
 Integration tests run real `git push`/`git clone` against
@@ -453,7 +453,7 @@ make test-all           # unit + fake GCS + real GCS in one go
 Versions come from git tags (setuptools_scm). To publish a release to PyPI (needs twine credentials):
 
 ```bash
-make check-dist         # optional: manifest, wheel contents and metadata checks
+make check-dist         # manifest, wheel contents and metadata checks (also run by make dist)
 ./release.sh v0.2.0     # on a clean, pushed main: tags, builds, asks, pushes the tag, uploads
 ```
 

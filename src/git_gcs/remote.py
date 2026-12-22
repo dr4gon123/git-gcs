@@ -116,10 +116,11 @@ def run(
             case "list":
                 reply(stdout, [*list_cmd(repo), ""])
             case "fetch":
-                bundles = gcs.list_all_bundles(repo)  # one listing per fetch batch, never per-ref re-lists
+                items: list[tuple[str, str]] = []
                 for fetch_line in read_batch(line, stdin):
                     _, sha, ref = (fetch_line.split() + ["", ""])[:3]
-                    workflows.fetch_ref(repo, local, ref, sha, bundles.get(ref, []), uri)
+                    items.append((ref, sha))
+                workflows.fetch_batch(repo, local, items, uri)
                 reply(stdout, [""])
             case "push":
                 refspecs = [

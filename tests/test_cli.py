@@ -1,5 +1,4 @@
 import argparse
-from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -9,41 +8,17 @@ from helpers import (
     SHA_B,
     SHA_C,
     SHA_D,
-    FakeBucket,
     age_object,
     make_bundle,
     plant,
     upload_chain,
 )
+from helpers import fake_bucket as _fake_bucket
+from helpers import make_test_bundle as _bundle
 
 from git_gcs import cli, gcs, workflows
-from git_gcs.chain import Bundle, ChainHealth
+from git_gcs.chain import ChainHealth
 from git_gcs.local_git import LocalGit
-
-T0 = datetime(2026, 1, 1, tzinfo=UTC)
-
-
-def _fake_bucket(repo: gcs.Repo) -> FakeBucket:
-    assert isinstance(repo.bucket, FakeBucket)
-    return repo.bucket
-
-
-def _bundle(
-    sha: str,
-    base: str | None = None,
-    size: int = 100,
-    ref: str = "refs/heads/main",
-) -> Bundle:
-    filename = f"{base}-{sha}.bundle" if base else f"{sha}.bundle"
-    return Bundle(
-        ref=ref,
-        sha=sha,
-        kind="delta" if base else "full",
-        base=base,
-        key=f"repo/{ref}/{filename}",
-        updated=T0,
-        size=size,
-    )
 
 
 def _stale_lock(repo: gcs.Repo) -> gcs.Lock:

@@ -56,7 +56,7 @@ def check_head(repo: gcs.Repo, head: str | None, refs: dict[str, str]) -> None:
         choice = input("Select new HEAD ref number (or Enter to skip): ").strip()
         if choice:
             selected = choices[int(choice)]
-            workflows.set_head(repo, selected)
+            gcs.set_head(repo, selected)
             print(f"HEAD updated to {selected}")
     except (ValueError, IndexError, EOFError):
         pass
@@ -102,7 +102,7 @@ def _unhealthy_message(report: workflows.RefReport) -> str:
                 f"clients see {sha}; --repair keeps the winner's chain"
             )
         case "gap":
-            base = (health.chain[0].base or "(none)")[:12]
+            base = (health.gap_base or "(none)")[:12]
             return f"  GAP: {report.ref} is broken at {base}, fetch fails mid-walk; --repair cleans up"
         case "redundant":
             return (
@@ -126,7 +126,7 @@ def _render_chains(
         return
     unhealthy = False
     for report in reports:
-        if report.health.state == "healthy" and not report.deep_bad:
+        if report.health.state == "healthy":
             continue
         unhealthy = True
         print(_unhealthy_message(report))
@@ -197,7 +197,7 @@ def protect_cmd(
     args: argparse.Namespace,
     repo_factory: Callable[[str], gcs.Repo] = gcs.Repo.from_uri,
 ) -> None:
-    workflows.protect_ref(repo_factory(args.uri), _branch_ref(args.branch))
+    gcs.protect_ref(repo_factory(args.uri), _branch_ref(args.branch))
     print(f"Protected branch: {args.branch}")
 
 
@@ -205,7 +205,7 @@ def unprotect_cmd(
     args: argparse.Namespace,
     repo_factory: Callable[[str], gcs.Repo] = gcs.Repo.from_uri,
 ) -> None:
-    workflows.unprotect_ref(repo_factory(args.uri), _branch_ref(args.branch))
+    gcs.unprotect_ref(repo_factory(args.uri), _branch_ref(args.branch))
     print(f"Unprotected branch: {args.branch}")
 
 

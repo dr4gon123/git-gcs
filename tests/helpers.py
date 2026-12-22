@@ -10,6 +10,9 @@ import pytest
 from google.api_core import exceptions as gcs_exceptions
 
 from git_gcs import gcs
+from git_gcs.chain import Bundle
+
+T0 = datetime(2026, 1, 1, tzinfo=UTC)
 
 _generations = itertools.count(1)
 
@@ -187,6 +190,30 @@ class FakeBucket:
         self.uploads.clear()
         self.deletes.clear()
         self.list_calls = 0
+
+
+def fake_bucket(repo: gcs.Repo) -> FakeBucket:
+    assert isinstance(repo.bucket, FakeBucket)
+    return repo.bucket
+
+
+def make_test_bundle(
+    sha: str,
+    base: str | None = None,
+    offset_s: int = 0,
+    size: int = 100,
+    ref: str = "refs/heads/main",
+) -> Bundle:
+    filename = f"{base}-{sha}.bundle" if base else f"{sha}.bundle"
+    return Bundle(
+        ref=ref,
+        sha=sha,
+        kind="delta" if base else "full",
+        base=base,
+        key=f"repo/{ref}/{filename}",
+        updated=T0 + timedelta(seconds=offset_s),
+        size=size,
+    )
 
 
 def run_git(cwd: Path, *args: str) -> str:
