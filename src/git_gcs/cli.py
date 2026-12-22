@@ -1,19 +1,38 @@
 import argparse
 import logging
 import sys
+from collections.abc import Callable, Mapping, Sequence
 
-from git_gcs import chain, gcs
-from git_gcs.infra import ConfigLoadError, env_verbose, init_logging, resolve_lock_ttl
+from git_gcs import gcs, workflows
+from git_gcs.chain import Bundle, ChainHealth
+from git_gcs.infra import (
+    ConfigLoadError,
+    env_verbose,
+    init_logging,
+    parse_positive_int,
+    resolve_lock_ttl,
+)
 from git_gcs.local_git import GitError, LocalGit
 
 logger = logging.getLogger(__name__)
 
 
-def _chain_line(ref: str, health: chain.ChainHealth) -> str:
+def _branch_ref(branch: str) -> str:
+    return f"refs/heads/{branch}"
+
+
+def format_shape(bundles: Sequence[Bundle]) -> str:
+    """`N full(s) + M delta(s)` — a chain's shape, as report lines spell it (spec §5, §7)."""
+    fulls = sum(b.kind == "full" for b in bundles)
+    deltas = len(bundles) - fulls
+    return f"{fulls} full{'s' if fulls != 1 else ''} + {deltas} delta{'s' if deltas != 1 else ''}"
+
+
+def _chain_line(ref: str, health: ChainHealth) -> str:
     """Report line per spec §7: `ref -> head [chain: N full(s) + M delta(s)]`; a fork names the
     winner explicitly, since what clients see is a pick_newest decision, not a structural given."""
     sha = health.winner.sha[:12] if health.winner else "(none)"
-    line = f"  {ref} -> {sha} [chain: {chain.format_shape(health.chain)}]"
+    line = f"  {ref} -> {sha} [chain: {format_shape(health.chain)}]"
     if health.state == "fork":
         line += f" [fork: clients see {sha}]"
     return line
@@ -28,6 +47,8 @@ def check_head(repo: gcs.Repo, head: str | None, refs: dict[str, str]) -> None:
         return
 
     print(f"\nWARNING: HEAD points to non-existent ref '{head}'")
+    if not refs:
+        return
     choices = sorted(refs)
     for i, ref in enumerate(choices):
         print(f"  [{i}] {ref}")
@@ -35,48 +56,49 @@ def check_head(repo: gcs.Repo, head: str | None, refs: dict[str, str]) -> None:
         choice = input("Select new HEAD ref number (or Enter to skip): ").strip()
         if choice:
             selected = choices[int(choice)]
-            gcs.set_head(repo, selected)
+            workflows.set_head(repo, selected)
             print(f"HEAD updated to {selected}")
     except (ValueError, IndexError, EOFError):
         pass
 
 
-def _render_repair(result: gcs.RepairResult) -> None:
-    if result.status == "skipped":
-        print(f"    Skipped: {result.reason}")
-        return
-    if result.status == "lock_lost":
-        print("    Lock lost during repair; deletes skipped, re-run to finish")
-        return
-    for key in result.deleted_keys:
-        print(f"    Deleting: {key}")
-    health = result.health
-    if result.status == "nothing_to_repair" or health is None:
-        print("    Nothing to repair")
-        return
-    sha = health.winner.sha[:12] if health.winner else "(none)"
-    deleted = len(result.deleted_keys)
-    match health.state:
-        case "fork":
-            print(f"    Kept fork winner {sha}, deleted {deleted} other bundle(s)")
-        case "gap":
-            if deleted:
-                print(f"    Deleted {deleted} broken bundle(s); next push self-heals")
+def _render_repair(outcome: workflows.RepairOutcome) -> None:
+    match outcome:
+        case workflows.RepairSkipped(reason=reason):
+            print(f"    Skipped: {reason}")
+        case workflows.RepairLockLost():
+            print("    Lock lost during repair; deletes skipped, re-run to finish")
+        case workflows.NothingToRepair():
+            print("    Nothing to repair")
+        case workflows.GapRemaining(health=health, deleted_keys=deleted_keys):
+            for key in deleted_keys:
+                print(f"    Deleting: {key}")
+            if deleted_keys:
+                print(f"    Deleted {len(deleted_keys)} broken bundle(s); next push self-heals")
+            sha = health.winner.sha[:12] if health.winner else "(none)"
             print(f"    Head {sha} is unreachable (gap), not fixable; next push self-heals")
-        case "redundant":
-            print(f"    Finished the compaction: deleted {deleted} covered link(s)")
-        case _:
-            tail = "; next push self-heals" if health.winner is None else ""
-            print(f"    Deleted {deleted} garbage bundle(s){tail}")
+        case workflows.Repaired(health=health, deleted_keys=deleted_keys):
+            for key in deleted_keys:
+                print(f"    Deleting: {key}")
+            sha = health.winner.sha[:12] if health.winner else "(none)"
+            deleted = len(deleted_keys)
+            match health.state:
+                case "fork":
+                    print(f"    Kept fork winner {sha}, deleted {deleted} other bundle(s)")
+                case "redundant":
+                    print(f"    Finished the compaction: deleted {deleted} covered link(s)")
+                case _:
+                    tail = "; next push self-heals" if health.winner is None else ""
+                    print(f"    Deleted {deleted} garbage bundle(s){tail}")
 
 
-def _unhealthy_message(report: gcs.RefReport) -> str:
+def _unhealthy_message(report: workflows.RefReport) -> str:
     health = report.health
     sha = health.winner.sha[:12] if health.winner else "(none)"
     match health.state:
         case "fork":
             return (
-                f"  FORK: {report.ref} has {report.heads_count} heads, "
+                f"  FORK: {report.ref} has {health.heads_count} heads, "
                 f"clients see {sha}; --repair keeps the winner's chain"
             )
         case "gap":
@@ -95,7 +117,8 @@ def _unhealthy_message(report: gcs.RefReport) -> str:
 
 
 def _render_chains(
-    repo: gcs.Repo, reports: list[gcs.RefReport], repair: bool, lock_ttl: int, deep: bool
+    reports: Sequence[workflows.RefReport],
+    repairs: Mapping[str, workflows.RepairOutcome],
 ) -> None:
     print("\nChecking bundle chains...")
     if not reports:
@@ -109,21 +132,27 @@ def _render_chains(
         print(_unhealthy_message(report))
         for key, reason in sorted(report.deep_bad.items()):
             print(f"    DEEP MISMATCH: {key} ({reason})")
-        if repair:
-            _render_repair(gcs.repair_ref(repo, report.ref, lock_ttl, deep=deep))
+        if report.ref in repairs:
+            _render_repair(repairs[report.ref])
     if not unhealthy:
         print("  All chains healthy.")
 
 
-def _render_locks(repo: gcs.Repo, stale_locks: list[gcs.LockInfo], clear: bool) -> None:
+def _render_locks(
+    stale_locks: Sequence[gcs.LockInfo],
+    cleared_locks: Sequence[workflows.LockClearResult],
+    *,
+    clear: bool,
+) -> None:
     print("\nChecking for stale locks...")
     if not stale_locks:
         print("  No stale locks found.")
         return
+    cleared_by_key = {item.lock.key: item.removed for item in cleared_locks}
     for lock in stale_locks:
         print(f"  STALE LOCK: {lock.key} (age: {lock.age:.0f}s, host: {lock.host})")
         if clear:
-            removed = gcs.delete_lock(repo, lock)
+            removed = cleared_by_key.get(lock.key, False)
             print("    Removed." if removed else "    Not removed, lock changed in the meantime.")
     if not clear:
         print("  Run with --clear-locks to remove them.")
@@ -131,122 +160,126 @@ def _render_locks(repo: gcs.Repo, stale_locks: list[gcs.LockInfo], clear: bool) 
 
 def doctor(repo: gcs.Repo, repair: bool, lock_ttl: int, clear_locks: bool, deep: bool) -> None:
     """Chain-aware doctor: single-pass repo snapshot, health report lines, then repair and lock sections."""
-    report = gcs.inspect_repo(repo, lock_ttl, deep=deep)
-    check_head(repo, report.head, report.refs)
-    if not report.refs:
+    run = workflows.run_doctor(repo, lock_ttl, repair=repair, clear_locks=clear_locks, deep=deep)
+    check_head(repo, run.report.head, run.report.refs)
+    if not run.report.ref_reports:
         print("No refs found. Repository appears empty.")
-        return
+    else:
+        print(f"\nFound {len(run.report.ref_reports)} ref(s):")
+        for ref_report in run.report.ref_reports:
+            line = _chain_line(ref_report.ref, ref_report.health)
+            if ref_report.protected:
+                line += " [PROTECTED]"
+            print(line)
+        _render_chains(run.report.ref_reports, run.repairs)
 
-    print(f"\nFound {len(report.refs)} ref(s):")
-    for ref_report in report.ref_reports:
-        line = _chain_line(ref_report.ref, ref_report.health)
-        if ref_report.protected:
-            line += " [PROTECTED]"
-        print(line)
-
-    _render_chains(repo, report.ref_reports, repair=repair, lock_ttl=lock_ttl, deep=deep)
-    _render_locks(repo, report.stale_locks, clear=clear_locks)
+    _render_locks(run.report.stale_locks, run.cleared_locks, clear=clear_locks)
     print("\nDone.")
 
 
-def doctor_cmd(args: argparse.Namespace) -> None:
-    repo = gcs.Repo.from_uri(args.uri)
+def doctor_cmd(
+    args: argparse.Namespace,
+    repo_factory: Callable[[str], gcs.Repo] = gcs.Repo.from_uri,
+) -> None:
+    lock_ttl = resolve_lock_ttl(args.lock_ttl)
+    repo = repo_factory(args.uri)
     print(f"Analyzing repository at {args.uri}\n")
     doctor(
         repo,
         repair=args.repair,
-        lock_ttl=resolve_lock_ttl(args.lock_ttl),
+        lock_ttl=lock_ttl,
         clear_locks=args.clear_locks,
         deep=args.deep,
     )
 
 
-def protect_cmd(args: argparse.Namespace) -> None:
-    gcs.protect_ref(gcs.Repo.from_uri(args.uri), f"refs/heads/{args.branch}")
+def protect_cmd(
+    args: argparse.Namespace,
+    repo_factory: Callable[[str], gcs.Repo] = gcs.Repo.from_uri,
+) -> None:
+    workflows.protect_ref(repo_factory(args.uri), _branch_ref(args.branch))
     print(f"Protected branch: {args.branch}")
 
 
-def unprotect_cmd(args: argparse.Namespace) -> None:
-    gcs.unprotect_ref(gcs.Repo.from_uri(args.uri), f"refs/heads/{args.branch}")
+def unprotect_cmd(
+    args: argparse.Namespace,
+    repo_factory: Callable[[str], gcs.Repo] = gcs.Repo.from_uri,
+) -> None:
+    workflows.unprotect_ref(repo_factory(args.uri), _branch_ref(args.branch))
     print(f"Unprotected branch: {args.branch}")
 
 
-def delete_branch(repo: gcs.Repo, ref: str, lock_ttl: int) -> None:
+def delete_branch(repo: gcs.Repo, branch: str, lock_ttl: int) -> None:
     """Delete a remote branch: the ref's whole bundle chain, under the ref lock."""
-    branch = ref.removeprefix("refs/heads/")
-    try:
-        gcs.delete_ref_guarded(repo, ref, lock_ttl, require_exists=True)
-    except gcs.ProtectedRefError:
-        sys.exit(f"Error: branch '{branch}' is protected. Unprotect it first.")
-    except gcs.RefNotFoundError:
-        sys.exit(f"Branch '{branch}' not found on remote.")
+    workflows.delete_ref(repo, _branch_ref(branch), lock_ttl, require_exists=True)
     print(f"Deleted branch: {branch}")
 
 
-def delete_branch_cmd(args: argparse.Namespace) -> None:
-    delete_branch(gcs.Repo.from_uri(args.uri), f"refs/heads/{args.branch}", resolve_lock_ttl(args.lock_ttl))
-
-
-def _render_compact(result: gcs.CompactResult) -> None:
-    sha = result.head_sha[:12] if result.head_sha else "(none)"
-    match result.status:
-        case "no_head":
-            print(f"{result.ref}: skipped, no head found")
-        case "already_compact":
-            print(f"{result.ref}: already compact (1 full, 0 deltas)")
-        case "fork":
-            print(f"{result.ref}: skipped, fork ({result.heads_count} heads); run git-gcs doctor")
-        case "missing_locally":
-            print(f"{result.ref}: local repo lacks tip {sha}; skipping")
-        case "dry_run":
-            print(
-                f"{result.ref}: {chain.format_shape(result.deletes)}, would compact "
-                f"{len(result.deletes)} bundles ({result.delete_bytes} bytes) into full {sha}"
-            )
-        case "head_moved":
-            print(
-                f"{result.ref}: skipped, head moved during compaction (now {result.reason}); re-run to finish"
-            )
-        case "lock_lost":
-            print(f"{result.ref}: lock lost during upload; deletes skipped, re-run to finish")
-        case "compacted":
-            print(f"{result.ref}: compacted {len(result.deletes)} bundles into full {sha}")
-        case "skipped":
-            print(f"{result.ref}: skipped, {result.reason}")
-
-
-def compact_repo(
-    repo: gcs.Repo,
-    lock_ttl: int,
-    dry_run: bool = False,
-    git_repo: LocalGit | None = None,
+def delete_branch_cmd(
+    args: argparse.Namespace,
+    repo_factory: Callable[[str], gcs.Repo] = gcs.Repo.from_uri,
 ) -> None:
-    """Collapse every ref's chain into one full bundle of its head; never moves a head."""
-    results = gcs.compact_repo(repo, git_repo or LocalGit(), lock_ttl, dry_run=dry_run)
-    if not results:
+    lock_ttl = resolve_lock_ttl(args.lock_ttl)
+    delete_branch(repo_factory(args.uri), args.branch, lock_ttl)
+
+
+def _render_compact(outcome: workflows.CompactOutcome) -> None:
+    match outcome:
+        case workflows.NoHead(ref=ref):
+            print(f"{ref}: skipped, no head found")
+        case workflows.AlreadyCompact(ref=ref, bundles=bundles):
+            print(f"{ref}: already compact ({format_shape(bundles)})")
+        case workflows.ForkSkipped(ref=ref, heads_count=heads_count):
+            print(f"{ref}: skipped, fork ({heads_count} heads); run git-gcs doctor")
+        case workflows.MissingLocally(ref=ref, head_sha=head_sha):
+            print(f"{ref}: local repo lacks tip {head_sha[:12]}; skipping")
+        case workflows.CompactDryRun(
+            ref=ref,
+            head_sha=head_sha,
+            chain_bundles=chain_bundles,
+            deletes=deletes,
+        ):
+            print(
+                f"{ref}: {format_shape(chain_bundles)}, would compact "
+                f"{len(deletes)} bundles ({outcome.delete_bytes} bytes) into full {head_sha[:12]}"
+            )
+        case workflows.HeadMoved(ref=ref, new_head_sha=new_head_sha):
+            new_sha = new_head_sha[:12] if new_head_sha else "(none)"
+            print(f"{ref}: skipped, head moved during compaction (now {new_sha}); re-run to finish")
+        case workflows.CompactLockLost(ref=ref):
+            print(f"{ref}: lock lost during upload; deletes skipped, re-run to finish")
+        case workflows.Compacted(ref=ref, head_sha=head_sha, deletes=deletes):
+            print(
+                f"{ref}: compacted {len(deletes)} bundles "
+                f"({outcome.delete_bytes} bytes) into full {head_sha[:12]}"
+            )
+        case workflows.CompactSkipped(ref=ref, reason=reason):
+            print(f"{ref}: skipped, {reason}")
+
+
+def compact_cmd(
+    args: argparse.Namespace,
+    local: LocalGit,
+    repo_factory: Callable[[str], gcs.Repo] = gcs.Repo.from_uri,
+) -> None:
+    lock_ttl = resolve_lock_ttl(args.lock_ttl)
+    outcomes = workflows.compact_repo(repo_factory(args.uri), local, lock_ttl, dry_run=args.dry_run)
+    if not outcomes:
         print("No refs found. Repository appears empty.")
         return
-    for result in results:
-        _render_compact(result)
+    for outcome in outcomes:
+        _render_compact(outcome)
 
 
-def compact_cmd(args: argparse.Namespace) -> None:
-    repo = gcs.Repo.from_uri(args.uri)
-    compact_repo(repo, lock_ttl=resolve_lock_ttl(args.lock_ttl), dry_run=args.dry_run)
-
-
-def positive_int(value: str) -> int:
+def _lock_ttl_arg(value: str) -> int:
     try:
-        parsed = int(value)
-    except ValueError as ex:
-        raise argparse.ArgumentTypeError(f"must be an integer, got '{value}'") from ex
-    if parsed <= 0:
-        raise argparse.ArgumentTypeError(f"must be positive, got {parsed}")
-    return parsed
+        return parse_positive_int(value, "--lock-ttl")
+    except ConfigLoadError as ex:
+        raise argparse.ArgumentTypeError(str(ex)) from ex
 
 
 def branch_name(value: str) -> str:
-    if not gcs.is_valid_ref(f"refs/heads/{value}"):
+    if value.startswith("refs/") or not gcs.is_valid_ref(_branch_ref(value)):
         raise argparse.ArgumentTypeError(f"invalid branch name '{value}'")
     return value
 
@@ -255,7 +288,7 @@ def _add_lock_ttl_argument(
     parser: argparse.ArgumentParser,
     help_text: str = "Lock TTL in seconds (default: GIT_REMOTE_GCS_LOCK_TTL, or 60)",
 ) -> None:
-    parser.add_argument("--lock-ttl", type=positive_int, default=None, help=help_text)
+    parser.add_argument("--lock-ttl", type=_lock_ttl_arg, default=None, help=help_text)
 
 
 def create_parser() -> argparse.ArgumentParser:
@@ -268,7 +301,7 @@ def create_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Enable debug logging to stderr (also via GIT_REMOTE_GCS_VERBOSE=1)",
     )
-    subparsers = parser.add_subparsers(required=True)
+    subparsers = parser.add_subparsers(required=True, dest="command")
 
     doctor_parser = subparsers.add_parser("doctor", help="Diagnose and fix repository issues")
     doctor_parser.add_argument("uri", help="GCS URI (gcs://bucket/prefix)")
@@ -290,7 +323,6 @@ def create_parser() -> argparse.ArgumentParser:
         doctor_parser,
         "Lock TTL in seconds for stale lock detection (default: GIT_REMOTE_GCS_LOCK_TTL, or 60)",
     )
-    doctor_parser.set_defaults(func=doctor_cmd)
 
     compact_parser = subparsers.add_parser(
         "compact",
@@ -302,36 +334,50 @@ def create_parser() -> argparse.ArgumentParser:
         "--dry-run", action="store_true", help="Report chains without uploading or deleting"
     )
     _add_lock_ttl_argument(compact_parser)
-    compact_parser.set_defaults(func=compact_cmd)
 
     protect_parser = subparsers.add_parser("protect", help="Protect a branch")
     protect_parser.add_argument("uri", help="GCS URI (gcs://bucket/prefix)")
     protect_parser.add_argument("branch", type=branch_name, help="Branch name to protect")
-    protect_parser.set_defaults(func=protect_cmd)
 
     unprotect_parser = subparsers.add_parser("unprotect", help="Unprotect a branch")
     unprotect_parser.add_argument("uri", help="GCS URI (gcs://bucket/prefix)")
     unprotect_parser.add_argument("branch", type=branch_name, help="Branch name to unprotect")
-    unprotect_parser.set_defaults(func=unprotect_cmd)
 
     delete_parser = subparsers.add_parser("delete-branch", help="Delete a remote branch")
     delete_parser.add_argument("uri", help="GCS URI (gcs://bucket/prefix)")
     delete_parser.add_argument("-b", "--branch", type=branch_name, required=True, help="Branch to delete")
     _add_lock_ttl_argument(delete_parser)
-    delete_parser.set_defaults(func=delete_branch_cmd)
 
     return parser
 
 
-def main() -> None:
-    args = create_parser().parse_args()
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    repo_factory: Callable[[str], gcs.Repo] = gcs.Repo.from_uri,
+    git_repo: LocalGit | None = None,
+) -> None:
+    args = create_parser().parse_args(argv)
     init_logging(verbose=args.verbose or env_verbose())
     try:
-        args.func(args)
+        local = git_repo if git_repo is not None else LocalGit()
+        match args.command:
+            case "doctor":
+                doctor_cmd(args, repo_factory=repo_factory)
+            case "compact":
+                compact_cmd(args, local, repo_factory=repo_factory)
+            case "protect":
+                protect_cmd(args, repo_factory=repo_factory)
+            case "unprotect":
+                unprotect_cmd(args, repo_factory=repo_factory)
+            case "delete-branch":
+                delete_branch_cmd(args, repo_factory=repo_factory)
     except (
         ValueError,
         ConfigLoadError,
         gcs.RefLockError,
+        gcs.ProtectedRefError,
+        gcs.RefNotFoundError,
         gcs.StorageError,
         GitError,
         OSError,

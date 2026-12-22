@@ -288,10 +288,3 @@ def reaches_chain_limit(bundles: list[Bundle], max_chain: int) -> bool:
 def head_refs(listing: dict[str, list[Bundle]]) -> dict[str, str]:
     """ref -> head sha for a bundle listing; the refs a client sees."""
     return {ref: head.sha for ref, bundles in sorted(listing.items()) if (head := pick_head(bundles))}
-
-
-def format_shape(bundles: list[Bundle]) -> str:
-    """`N full(s) + M delta(s)` — a chain's shape, as report lines spell it (spec §5, §7)."""
-    fulls = sum(b.kind == "full" for b in bundles)
-    deltas = len(bundles) - fulls
-    return f"{fulls} full{'s' if fulls != 1 else ''} + {deltas} delta{'s' if deltas != 1 else ''}"

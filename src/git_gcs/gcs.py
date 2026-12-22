@@ -1,4 +1,4 @@
-"""GCS repository store, Ref lock discipline, and structured repository workflows.
+"""GCS repository store and Ref lock discipline.
 
 Storage layout in GCS:
     <prefix>/HEAD                              - contains the default branch ref
@@ -13,7 +13,6 @@ import json
 import logging
 import os
 import re
-import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -23,15 +22,14 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Protocol
 
 from google.api_core import exceptions as gcs_exceptions
 from google.auth.exceptions import GoogleAuthError
 from google.cloud import storage
 
 from git_gcs import chain
-from git_gcs.chain import SHA_RE, Bundle, ChainHealth, header_mismatch, parse_bundle_header
-from git_gcs.local_git import GitError, LocalGit
+from git_gcs.chain import SHA_RE, Bundle, header_mismatch, parse_bundle_header
 
 logger = logging.getLogger(__name__)
 
@@ -212,53 +210,6 @@ class RepoSnapshot:
     bundles: dict[str, list[Bundle]]
     protected: set[str]
     locks: list[LockInfo]
-
-
-@dataclass(frozen=True)
-class RefReport:
-    ref: str
-    health: ChainHealth
-    protected: bool
-    heads_count: int
-    deep_bad: dict[str, str] = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
-class DoctorReport:
-    head: str | None
-    refs: dict[str, str]
-    ref_reports: list[RefReport]
-    stale_locks: list[LockInfo]
-
-
-@dataclass(frozen=True)
-class RepairResult:
-    ref: str
-    status: Literal["repaired", "nothing_to_repair", "gap", "lock_lost", "skipped"]
-    health: ChainHealth | None = None
-    deleted_keys: list[str] = field(default_factory=list)
-    reason: str | None = None
-
-
-@dataclass(frozen=True)
-class CompactResult:
-    ref: str
-    status: Literal[
-        "compacted",
-        "dry_run",
-        "already_compact",
-        "no_head",
-        "fork",
-        "missing_locally",
-        "head_moved",
-        "lock_lost",
-        "skipped",
-    ]
-    head_sha: str | None = None
-    heads_count: int = 0
-    deletes: list[Bundle] = field(default_factory=list)
-    delete_bytes: int = 0
-    reason: str | None = None
 
 
 def is_valid_bucket_name(bucket: str) -> bool:
@@ -711,125 +662,3 @@ def deep_check_bundles(
         if reason is not None:
             bad[bundle.key] = reason
     return bad
-
-
-def inspect_repo(repo: Repo, lock_ttl: int, *, deep: bool = False) -> DoctorReport:
-    """Single-pass repository inspection for `git-gcs doctor`."""
-    snapshot = snapshot_repo(repo)
-    refs = chain.head_refs(snapshot.bundles)
-    head = get_head(repo)
-    ref_reports: list[RefReport] = []
-    for ref, bundles in sorted(snapshot.bundles.items()):
-        bad = deep_check_bundles(repo, bundles) if deep else {}
-        health = chain.chain_health(bundles, bad)
-        heads_count = len({b.sha for b in chain.head_bundles(bundles)})
-        ref_reports.append(
-            RefReport(
-                ref=ref,
-                health=health,
-                protected=ref in snapshot.protected,
-                heads_count=heads_count,
-                deep_bad=bad,
-            )
-        )
-    stale_locks = [lock for lock in snapshot.locks if lock.age > lock_ttl]
-    return DoctorReport(head=head, refs=refs, ref_reports=ref_reports, stale_locks=stale_locks)
-
-
-def repair_ref(repo: Repo, ref: str, lock_ttl: int, *, deep: bool = False) -> RepairResult:
-    """Repair one ref to one healthy minimal chain under its Ref lock."""
-    try:
-        with ref_lock(repo, ref, lock_ttl) as lock:
-            fresh = list_ref_bundles(repo, ref)
-            bad = deep_check_bundles(repo, fresh) if deep else {}
-            health = chain.chain_health(fresh, bad)
-            deleted_keys = [b.key for b in health.extra]
-            if deleted_keys and not holds_lock(repo, lock):
-                return RepairResult(ref=ref, status="lock_lost", health=health)
-            if deleted_keys:
-                delete_blobs(repo, deleted_keys)
-            if health.state == "healthy":
-                return RepairResult(ref=ref, status="nothing_to_repair", health=health)
-            if health.state == "gap":
-                return RepairResult(ref=ref, status="gap", health=health, deleted_keys=deleted_keys)
-            return RepairResult(ref=ref, status="repaired", health=health, deleted_keys=deleted_keys)
-    except RefLockError as ex:
-        return RepairResult(ref=ref, status="skipped", reason=str(ex))
-
-
-def _apply_compaction(repo: Repo, ref: str, head_sha: str, bundle_path: Path, lock_ttl: int) -> CompactResult:
-    with ref_lock(repo, ref, lock_ttl) as lock:
-        fresh = list_ref_bundles(repo, ref)
-        fresh_head = chain.pick_head(fresh)
-        if fresh_head is None or fresh_head.sha != head_sha:
-            now = fresh_head.sha[:12] if fresh_head else "(none)"
-            return CompactResult(ref=ref, status="head_moved", head_sha=head_sha, reason=now)
-        deletes = chain.compaction_deletes(fresh, head_sha)
-        if not deletes:
-            return CompactResult(ref=ref, status="already_compact", head_sha=head_sha)
-        upload_bundle(repo, ref, head_sha, bundle_path)
-        if not holds_lock(repo, lock):
-            return CompactResult(ref=ref, status="lock_lost", head_sha=head_sha)
-        delete_blobs(repo, [b.key for b in deletes])
-        return CompactResult(
-            ref=ref,
-            status="compacted",
-            head_sha=head_sha,
-            deletes=deletes,
-            delete_bytes=sum(b.size for b in deletes),
-        )
-
-
-def compact_ref(
-    repo: Repo,
-    ref: str,
-    bundles: list[Bundle],
-    git_repo: LocalGit,
-    lock_ttl: int,
-    *,
-    dry_run: bool = False,
-) -> CompactResult:
-    """Collapse one ref's chain into a single full bundle of its head; never moves a head."""
-    plan = chain.plan_compaction(bundles)
-    if plan.status != "compact":
-        return CompactResult(
-            ref=ref,
-            status=plan.status,
-            head_sha=plan.head.sha if plan.head else None,
-            heads_count=plan.heads_count if plan.status == "fork" else 0,
-        )
-    if plan.head is None:
-        return CompactResult(ref=ref, status="no_head")
-    head = plan.head
-    if not git_repo.has_object(head.sha):
-        return CompactResult(ref=ref, status="missing_locally", head_sha=head.sha)
-    if dry_run:
-        return CompactResult(
-            ref=ref,
-            status="dry_run",
-            head_sha=head.sha,
-            deletes=plan.deletes,
-            delete_bytes=plan.delete_bytes,
-        )
-
-    try:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            path = git_repo.create_full_bundle(head.sha, Path(tmpdir) / f"{head.sha}.bundle")
-            return _apply_compaction(repo, ref, head.sha, path, lock_ttl)
-    except (RefLockError, GitError) as ex:
-        return CompactResult(ref=ref, status="skipped", head_sha=head.sha, reason=str(ex))
-
-
-def compact_repo(
-    repo: Repo,
-    git_repo: LocalGit,
-    lock_ttl: int,
-    *,
-    dry_run: bool = False,
-) -> list[CompactResult]:
-    """Collapse every ref's chain into one full bundle of its head."""
-    listing = list_all_bundles(repo)
-    return [
-        compact_ref(repo, ref, bundles, git_repo, lock_ttl, dry_run=dry_run)
-        for ref, bundles in sorted(listing.items())
-    ]

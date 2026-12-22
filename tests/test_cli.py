@@ -1,389 +1,322 @@
-# pyright: basic
+import argparse
+from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
-from conftest import age_object, commit, make_bundle, plant, run_git, upload_chain
+from conftest import FakeBucket
+from helpers import (
+    SHA_A,
+    SHA_B,
+    SHA_C,
+    SHA_D,
+    age_object,
+    make_bundle,
+    plant,
+    upload_chain,
+)
 
-from git_gcs import chain, cli, gcs
+from git_gcs import cli, gcs, workflows
+from git_gcs.chain import Bundle, ChainHealth
+from git_gcs.local_git import LocalGit
 
-ORPHAN = "0" * 40  # 40-hex but never planted: no bundle provides it
+T0 = datetime(2026, 1, 1, tzinfo=UTC)
 
 
-def _stale_lock(repo) -> gcs.Lock:
+def _fake_bucket(repo: gcs.Repo) -> FakeBucket:
+    assert isinstance(repo.bucket, FakeBucket)
+    return repo.bucket
+
+
+def _bundle(
+    sha: str,
+    base: str | None = None,
+    size: int = 100,
+    ref: str = "refs/heads/main",
+) -> Bundle:
+    filename = f"{base}-{sha}.bundle" if base else f"{sha}.bundle"
+    return Bundle(
+        ref=ref,
+        sha=sha,
+        kind="delta" if base else "full",
+        base=base,
+        key=f"repo/{ref}/{filename}",
+        updated=T0,
+        size=size,
+    )
+
+
+def _stale_lock(repo: gcs.Repo) -> gcs.Lock:
     lock = gcs.acquire_lock(repo, "refs/heads/main", ttl=60)
     assert lock is not None
     age_object(repo, lock.key, 120)
     return lock
 
 
-def _health(repo, ref="refs/heads/main"):
-    return chain.chain_health(gcs.list_ref_bundles(repo, ref))
-
-
-def test_chain_health_healthy(repo):
-    plant(repo, "refs/heads/main", "a" * 40)
-    plant(repo, "refs/heads/main", "b" * 40, base="a" * 40)
-    plant(repo, "refs/heads/main", "c" * 40, base="b" * 40)
-
-    health = _health(repo)
-
-    assert health.state == "healthy"
-    assert health.winner is not None
-    assert health.winner.sha == "c" * 40
-    assert [(b.kind, b.sha) for b in health.chain] == [
-        ("full", "a" * 40),
-        ("delta", "b" * 40),
-        ("delta", "c" * 40),
-    ]
-    assert health.extra == []
-
-
-def test_chain_health_redundant_full(repo):
-    # mid-compaction leftover: a full of the head plus the links it supersedes
-    a, b = plant(repo, "refs/heads/main", "a" * 40), plant(repo, "refs/heads/main", "b" * 40, base="a" * 40)
-    plant(repo, "refs/heads/main", "b" * 40)
-
-    health = _health(repo)
-
-    assert health.state == "redundant"
-    assert health.winner is not None
-    assert health.winner.sha == "b" * 40
-    assert [b.key for b in health.extra] == sorted([a, b])
-
-
-def test_chain_health_fork(repo):
-    plant(repo, "refs/heads/main", "a" * 40)
-    plant(repo, "refs/heads/main", "b" * 40, base="a" * 40)
-    age_object(repo, repo.key("refs/heads/main", f"{'a' * 40}-{'b' * 40}.bundle"), 30)
-    plant(repo, "refs/heads/main", "d" * 40)  # a freshly reset full: the newest head
-
-    health = _health(repo)
-
-    assert health.state == "fork"
-    assert health.winner is not None
-    assert health.winner.sha == "d" * 40  # clients see pick_newest's winner
-    assert sorted(b.sha for b in health.extra) == ["a" * 40, "b" * 40]  # the loser chain
-
-
-def test_chain_health_gap(repo):
-    c, d = (
-        plant(repo, "refs/heads/main", "c" * 40, base=ORPHAN),
-        plant(repo, "refs/heads/main", "d" * 40, base="c" * 40),
+def test_format_shape() -> None:
+    assert cli.format_shape([]) == "0 fulls + 0 deltas"
+    assert cli.format_shape([_bundle(SHA_A)]) == "1 full + 0 deltas"
+    assert cli.format_shape([_bundle(SHA_A), _bundle(SHA_B, base=SHA_A)]) == "1 full + 1 delta"
+    assert (
+        cli.format_shape(
+            [_bundle(SHA_A), _bundle(SHA_B), _bundle(SHA_C, base=SHA_B), _bundle(SHA_D, base=SHA_C)]
+        )
+        == "2 fulls + 2 deltas"
     )
 
-    health = _health(repo)
 
-    assert health.state == "gap"  # clients see d, but fetching fails mid-walk
-    assert health.winner is not None
-    assert health.winner.sha == "d" * 40
-    assert [b.key for b in health.chain] == sorted([c, d])  # the broken chain itself
-    assert health.extra == []  # nothing to delete: the head's broken chain is kept
+def test_check_head_skips_input_when_refs_empty(
+    repo: gcs.Repo, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def fail_input(_prompt: str = "") -> str:
+        raise AssertionError("input() must not be called when refs is empty")
 
-
-def test_chain_health_garbage(repo):
-    plant(repo, "refs/heads/main", "a" * 40)
-    plant(repo, "refs/heads/main", "b" * 40, base="a" * 40)
-    plant(repo, "refs/heads/main", "c" * 40, base="b" * 40)
-    orphan = plant(repo, "refs/heads/main", "c" * 40, base=ORPHAN)  # a crashed side upload
-
-    health = _health(repo)
-
-    assert health.state == "garbage"
-    assert health.winner is not None
-    assert health.winner.sha == "c" * 40
-    assert [b.key for b in health.extra] == [orphan]
-
-
-def test_chain_health_deep_mismatch_is_garbage(repo):
-    plant(repo, "refs/heads/main", "a" * 40)
-    key = plant(repo, "refs/heads/main", "b" * 40, base="a" * 40)
-
-    health = chain.chain_health(gcs.list_ref_bundles(repo, "refs/heads/main"), {key: "prerequisite mismatch"})
-
-    assert health.state == "garbage"
-    assert [b.key for b in health.extra] == [key]  # flagged bundles are what --repair deletes
-    assert health.winner is not None
-    assert health.winner.sha == "a" * 40  # the flagged bundle is out of the graph
-
-
-def test_compact_collapses_all_refs_and_keeps_heads(repo, work_dir, capsys):
-    shas, files = upload_chain(repo, "refs/heads/main", work_dir, ["a", "b", "c"])
-    for filename, path in files.items():
-        repo.bucket.blob(repo.key("refs/heads/other", filename)).upload_from_filename(str(path))
-    heads = {"refs/heads/main": shas[-1], "refs/heads/other": shas[-1]}
-    assert gcs.list_refs(repo) == heads
-
-    cli.compact_repo(repo, lock_ttl=60)
+    monkeypatch.setattr("builtins.input", fail_input)
+    cli.check_head(repo, "refs/heads/missing", {})
 
     out = capsys.readouterr().out
-    assert f"refs/heads/main: compacted 3 bundles into full {shas[-1][:12]}" in out
-    assert f"refs/heads/other: compacted 3 bundles into full {shas[-1][:12]}" in out
-    for ref in heads:
-        assert [(b.kind, b.sha) for b in gcs.list_ref_bundles(repo, ref)] == [("full", shas[-1])]
-    assert gcs.list_refs(repo) == heads  # compact never forks: the heads are identical before/after
-    assert "my-repo/HEAD" not in repo.bucket.objects  # HEAD bookkeeping untouched
-    assert run_git(work_dir, "for-each-ref", "refs/gcs-temp") == ""  # the pinned temp ref never leaks
+    assert "HEAD -> refs/heads/missing" in out
+    assert "WARNING: HEAD points to non-existent ref 'refs/heads/missing'" in out
+    assert "Select new HEAD" not in out
 
 
-def test_compact_dry_run_reports_without_mutating(repo, work_dir, capsys):
-    shas, files = upload_chain(repo, "refs/heads/main", work_dir, ["a", "b", "c"])
-    # a chain this clone knows nothing about: dry-run reports the skip with its reason too
-    plant(repo, "refs/heads/ghost", "e" * 40)
-    plant(repo, "refs/heads/ghost", "f" * 40, base="e" * 40)
-    before = dict(repo.bucket.objects)
-    expected_bytes = sum(path.stat().st_size for path in files.values())
-
-    cli.compact_repo(repo, lock_ttl=60, dry_run=True)
+def test_check_head_prompts_and_updates_when_refs_present(
+    repo: gcs.Repo, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "1")
+    cli.check_head(repo, "refs/heads/missing", {"refs/heads/main": SHA_A, "refs/heads/dev": SHA_B})
 
     out = capsys.readouterr().out
-    expected = (
-        f"refs/heads/main: 1 full + 2 deltas, would compact 3 bundles ({expected_bytes} bytes) "
-        f"into full {shas[-1][:12]}"
+    assert "[0] refs/heads/dev" in out
+    assert "[1] refs/heads/main" in out
+    assert "HEAD updated to refs/heads/main" in out
+    assert gcs.get_head(repo) == "refs/heads/main"
+
+
+def test_render_compact_variants(capsys: pytest.CaptureFixture[str]) -> None:
+    ref = "refs/heads/main"
+    b_a = _bundle(SHA_A, size=500)
+    b_ab = _bundle(SHA_B, base=SHA_A, size=50)
+    b_full_b = _bundle(SHA_B, size=520)
+
+    # CompactDryRun with leftover full uses chain_bundles for shape, deletes for count/bytes
+    cli._render_compact(
+        workflows.CompactDryRun(
+            ref=ref,
+            head_sha=SHA_B,
+            chain_bundles=[b_a, b_ab, b_full_b],
+            deletes=[b_a, b_ab],
+        )
     )
-    assert expected in out
-    assert "refs/heads/ghost: local repo lacks tip" in out
-    assert repo.bucket.objects == before  # nothing uploaded, nothing deleted
+    assert (
+        capsys.readouterr().out.strip()
+        == f"{ref}: 2 fulls + 1 delta, would compact 2 bundles (550 bytes) into full {SHA_B[:12]}"
+    )
+
+    # AlreadyCompact renders actual shape instead of hardcoded (1 full, 0 deltas)
+    cli._render_compact(workflows.AlreadyCompact(ref=ref, head_sha=SHA_B, bundles=[b_full_b, b_full_b]))
+    assert capsys.readouterr().out.strip() == f"{ref}: already compact (2 fulls + 0 deltas)"
+
+    # Compacted includes delete_bytes
+    cli._render_compact(workflows.Compacted(ref=ref, head_sha=SHA_B, deletes=[b_a, b_ab]))
+    assert capsys.readouterr().out.strip() == f"{ref}: compacted 2 bundles (550 bytes) into full {SHA_B[:12]}"
+
+    # HeadMoved shows explicit SHA and (none)
+    cli._render_compact(workflows.HeadMoved(ref=ref, expected_sha=SHA_A, new_head_sha=SHA_C))
+    assert (
+        capsys.readouterr().out.strip()
+        == f"{ref}: skipped, head moved during compaction (now {SHA_C[:12]}); re-run to finish"
+    )
+    cli._render_compact(workflows.HeadMoved(ref=ref, expected_sha=SHA_A, new_head_sha=None))
+    assert (
+        capsys.readouterr().out.strip()
+        == f"{ref}: skipped, head moved during compaction (now (none)); re-run to finish"
+    )
+
+    # Remaining outcome variants
+    cli._render_compact(workflows.NoHead(ref=ref))
+    assert "skipped, no head found" in capsys.readouterr().out
+
+    cli._render_compact(workflows.ForkSkipped(ref=ref, head_sha=SHA_B, heads_count=3))
+    assert "skipped, fork (3 heads); run git-gcs doctor" in capsys.readouterr().out
+
+    cli._render_compact(workflows.MissingLocally(ref=ref, head_sha=SHA_B))
+    assert f"local repo lacks tip {SHA_B[:12]}; skipping" in capsys.readouterr().out
+
+    cli._render_compact(workflows.CompactLockLost(ref=ref, head_sha=SHA_B))
+    assert "lock lost during upload" in capsys.readouterr().out
+
+    cli._render_compact(workflows.CompactSkipped(ref=ref, head_sha=SHA_B, reason="boom"))
+    assert "skipped, boom" in capsys.readouterr().out
 
 
-def test_compact_finishes_crash_leftovers(repo, work_dir, capsys):
-    shas, _ = upload_chain(repo, "refs/heads/main", work_dir, ["a", "b", "c"])
-    tip = shas[-1]
-    head_full = make_bundle(work_dir, "head.bundle", "main")
-    # a crashed compaction uploaded its full-of-head but died before deleting the old chain
-    repo.bucket.blob(repo.key("refs/heads/main", f"{tip}.bundle")).upload_from_filename(str(head_full))
+def test_render_repair_and_chains_pure(capsys: pytest.CaptureFixture[str]) -> None:
+    ref = "refs/heads/main"
+    b_a = _bundle(SHA_A)
+    b_b = _bundle(SHA_B, base=SHA_A)
+    b_gap = _bundle(SHA_C, base=SHA_D)
 
-    cli.compact_repo(repo, lock_ttl=60)
-
-    assert [b.key.rpartition("/")[2] for b in gcs.list_ref_bundles(repo, "refs/heads/main")] == [
-        f"{tip}.bundle"
-    ]
-    assert gcs.list_refs(repo) == {"refs/heads/main": tip}
-    assert "compacted 3 bundles into full" in capsys.readouterr().out
-
-
-def test_compact_skips_ref_missing_locally(repo, work_dir, capsys):
-    # a chain pushed by another client; this clone's local repo lacks the tip
-    plant(repo, "refs/heads/remote-only", "e" * 40)
-    plant(repo, "refs/heads/remote-only", "f" * 40, base="e" * 40)
-    before = set(repo.bucket.objects)
-
-    cli.compact_repo(repo, lock_ttl=60)
-
+    # GapRemaining with deleted keys
+    gap_health = ChainHealth(state="gap", winner=b_gap, chain=[b_gap], heads_count=1)
+    cli._render_repair(workflows.GapRemaining(ref=ref, health=gap_health, deleted_keys=["k1"]))
     out = capsys.readouterr().out
-    assert "refs/heads/remote-only: local repo lacks tip" in out
-    assert set(repo.bucket.objects) == before  # untouched; the run stays re-runnable
+    assert "Deleting: k1" in out
+    assert "Deleted 1 broken bundle(s); next push self-heals" in out
+    assert f"Head {SHA_C[:12]} is unreachable (gap), not fixable; next push self-heals" in out
+
+    # GapRemaining without deleted keys
+    cli._render_repair(workflows.GapRemaining(ref=ref, health=gap_health, deleted_keys=[]))
+    out = capsys.readouterr().out
+    assert "Deleted " not in out
+    assert f"Head {SHA_C[:12]} is unreachable (gap), not fixable; next push self-heals" in out
+
+    # NothingToRepair, RepairLockLost, RepairSkipped, un-headed Repaired
+    healthy = ChainHealth(state="healthy", winner=b_b, chain=[b_a, b_b], heads_count=1)
+    cli._render_repair(workflows.NothingToRepair(ref=ref, health=healthy))
+    assert "Nothing to repair" in capsys.readouterr().out
+
+    cli._render_repair(workflows.RepairLockLost(ref=ref, health=healthy))
+    assert "Lock lost during repair" in capsys.readouterr().out
+
+    cli._render_repair(workflows.RepairSkipped(ref=ref, reason="busy"))
+    assert "Skipped: busy" in capsys.readouterr().out
+
+    unheaded = ChainHealth(state="garbage", winner=None, extra=[b_a], heads_count=0)
+    cli._render_repair(workflows.Repaired(ref=ref, health=unheaded, deleted_keys=[b_a.key]))
+    assert "Deleted 1 garbage bundle(s); next push self-heals" in capsys.readouterr().out
+
+    # Fork message uses health.heads_count directly
+    fork_health = ChainHealth(state="fork", winner=b_b, chain=[b_a, b_b], extra=[b_gap], heads_count=2)
+    report = workflows.RefReport(ref=ref, health=fork_health, protected=False, deep_bad={"bad": "mismatch"})
+    cli._render_chains(
+        [report],
+        {ref: workflows.Repaired(ref=ref, health=fork_health, deleted_keys=[b_gap.key])},
+    )
+    out = capsys.readouterr().out
+    assert f"FORK: {ref} has 2 heads, clients see {SHA_B[:12]}" in out
+    assert "DEEP MISMATCH: bad (mismatch)" in out
+    assert f"Kept fork winner {SHA_B[:12]}, deleted 1 other bundle(s)" in out
 
 
-def test_compact_skips_forks(repo, work_dir, capsys):
-    upload_chain(repo, "refs/heads/main", work_dir, ["a", "b"])
-    plant(repo, "refs/heads/main", "e" * 40)  # fork head
-    before = set(repo.bucket.objects)
-
-    cli.compact_repo(repo, lock_ttl=60)
-
-    assert "refs/heads/main: skipped, fork (2 heads); run git-gcs doctor" in capsys.readouterr().out
-    assert set(repo.bucket.objects) == before  # fork losers are doctor's business, not compaction's
-
-
-def test_compact_cmd_honors_env_lock_ttl_when_flag_absent(repo, work_dir, monkeypatch, capsys):
-    """compact defaults to the same Config.lock_ttl a push uses (spec §5): GIT_REMOTE_GCS_LOCK_TTL."""
+def test_compact_cmd_honors_env_lock_ttl_and_flag_override(
+    repo: gcs.Repo, work_dir: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     upload_chain(repo, "refs/heads/main", work_dir, ["a", "b", "c"])
     lock = gcs.acquire_lock(repo, "refs/heads/main", ttl=3600)
     assert lock is not None
-    age_object(repo, lock.key, 300)  # stale for the 60s default, fresh for the env TTL
+    age_object(repo, lock.key, 300)  # stale for 60s, fresh for 600s
     monkeypatch.setenv("GIT_REMOTE_GCS_LOCK_TTL", "600")
-    monkeypatch.setattr(gcs.Repo, "from_uri", classmethod(lambda cls, uri: repo))
+    local = LocalGit(work_dir)
 
-    args = cli.create_parser().parse_args(["compact", "gcs://bucket/my-repo"])
-    assert args.lock_ttl is None  # the env decides only when the flag is absent
-    cli.compact_cmd(args)
-
-    # the env TTL keeps the 300s lock fresh: compact skips instead of stealing it
+    cli.main(
+        ["compact", "gcs://bucket/my-repo"],
+        repo_factory=lambda _uri: repo,
+        git_repo=local,
+    )
     out = capsys.readouterr().out
     assert "skipped, failed to acquire ref lock" in out
     assert "compacted" not in out
 
-
-def test_compact_cmd_lock_ttl_flag_overrides_env(repo, work_dir, monkeypatch, capsys):
-    upload_chain(repo, "refs/heads/main", work_dir, ["a", "b", "c"])
-    lock = gcs.acquire_lock(repo, "refs/heads/main", ttl=3600)
-    assert lock is not None
-    age_object(repo, lock.key, 300)  # stale for the explicit flag, fresh for the env TTL
-    monkeypatch.setenv("GIT_REMOTE_GCS_LOCK_TTL", "600")
-    monkeypatch.setattr(gcs.Repo, "from_uri", classmethod(lambda cls, uri: repo))
-
-    args = cli.create_parser().parse_args(["compact", "gcs://bucket/my-repo", "--lock-ttl", "60"])
-    cli.compact_cmd(args)
-
-    assert "compacted 3 bundles into full" in capsys.readouterr().out  # the flag won: lock taken
+    cli.main(
+        ["compact", "gcs://bucket/my-repo", "--lock-ttl", "60"],
+        repo_factory=lambda _uri: repo,
+        git_repo=local,
+    )
+    assert "compacted 3 bundles (" in capsys.readouterr().out
 
 
-def test_doctor_report_lines_are_chain_aware(repo, capsys):
-    plant(repo, "refs/heads/main", "a" * 40)
-    plant(repo, "refs/heads/main", "b" * 40, base="a" * 40)
-    plant(repo, "refs/heads/main", "c" * 40, base="b" * 40)
-    plant(repo, "refs/heads/wip", "e" * 40)
+def test_doctor_report_lines_are_chain_aware(repo: gcs.Repo, capsys: pytest.CaptureFixture[str]) -> None:
+    plant(repo, "refs/heads/main", SHA_A)
+    plant(repo, "refs/heads/main", SHA_B, base=SHA_A)
+    plant(repo, "refs/heads/main", SHA_C, base=SHA_B)
+    plant(repo, "refs/heads/wip", SHA_D)
     gcs.protect_ref(repo, "refs/heads/main")
     gcs.set_head(repo, "refs/heads/main")
 
     cli.doctor(repo, repair=False, lock_ttl=60, clear_locks=False, deep=False)
 
     out = capsys.readouterr().out
-    assert f"  refs/heads/main -> {'c' * 12} [chain: 1 full + 2 deltas] [PROTECTED]" in out
-    assert f"  refs/heads/wip -> {'e' * 12} [chain: 1 full + 0 deltas]" in out
+    assert f"  refs/heads/main -> {SHA_C[:12]} [chain: 1 full + 2 deltas] [PROTECTED]" in out
+    assert f"  refs/heads/wip -> {SHA_D[:12]} [chain: 1 full + 0 deltas]" in out
     assert "All chains healthy." in out
-    assert "No stale locks found." in out  # check_head/check_locks sections unchanged
+    assert "No stale locks found." in out
     assert "HEAD -> refs/heads/main" in out
 
 
-def test_doctor_report_line_names_fork_winner(repo, capsys):
-    plant(repo, "refs/heads/main", "a" * 40)
-    plant(repo, "refs/heads/main", "b" * 40, base="a" * 40)
-    age_object(repo, repo.key("refs/heads/main", f"{'a' * 40}-{'b' * 40}.bundle"), 30)
-    plant(repo, "refs/heads/main", "d" * 40)  # the newest head: what clients see
+def test_doctor_report_line_names_fork_winner(repo: gcs.Repo, capsys: pytest.CaptureFixture[str]) -> None:
+    plant(repo, "refs/heads/main", SHA_A)
+    plant(repo, "refs/heads/main", SHA_B, base=SHA_A)
+    age_object(repo, repo.key("refs/heads/main", f"{SHA_A}-{SHA_B}.bundle"), 30)
+    plant(repo, "refs/heads/main", SHA_D)
 
     cli.doctor(repo, repair=False, lock_ttl=60, clear_locks=False, deep=False)
 
     out = capsys.readouterr().out
-    assert f"  refs/heads/main -> {'d' * 12} [chain: 1 full + 0 deltas] [fork: clients see {'d' * 12}]" in out
+    expected = f"  refs/heads/main -> {SHA_D[:12]} [chain: 1 full + 0 deltas] [fork: clients see {SHA_D[:12]}]"
+    assert expected in out
     assert "FORK:" in out and "has 2 heads" in out
 
 
-def test_doctor_empty_repo(repo, capsys):
+def test_doctor_empty_repo_and_stale_lock_clearing(repo: gcs.Repo, capsys: pytest.CaptureFixture[str]) -> None:
     cli.doctor(repo, repair=False, lock_ttl=60, clear_locks=False, deep=False)
-
     out = capsys.readouterr().out
     assert "No refs found. Repository appears empty." in out
+    assert "No stale locks found." in out
+
+    # Empty repo with stale lock: still visible and clearable!
+    lock = _stale_lock(repo)
+    cli.doctor(repo, repair=False, lock_ttl=60, clear_locks=True, deep=False)
+    out = capsys.readouterr().out
+    assert "No refs found. Repository appears empty." in out
+    assert f"STALE LOCK: {lock.key}" in out
+    assert "Removed." in out
+    assert not _fake_bucket(repo).has_key(lock.key)
 
 
-def test_doctor_keeps_stale_locks_by_default(repo):
+def test_doctor_keeps_stale_locks_by_default(repo: gcs.Repo, capsys: pytest.CaptureFixture[str]) -> None:
+    plant(repo, "refs/heads/main", SHA_A)
     lock = _stale_lock(repo)
 
     cli.doctor(repo, repair=False, lock_ttl=60, clear_locks=False, deep=False)
 
+    out = capsys.readouterr().out
     assert gcs.holds_lock(repo, lock)
+    assert f"STALE LOCK: {lock.key}" in out
+    assert "Run with --clear-locks to remove them." in out
 
 
-def test_doctor_clears_stale_locks(repo):
-    plant(repo, "refs/heads/main", "a" * 40)
+def test_doctor_clears_stale_locks(repo: gcs.Repo, capsys: pytest.CaptureFixture[str]) -> None:
+    plant(repo, "refs/heads/main", SHA_A)
     lock = _stale_lock(repo)
 
     cli.doctor(repo, repair=False, lock_ttl=60, clear_locks=True, deep=False)
 
+    out = capsys.readouterr().out
     assert not gcs.holds_lock(repo, lock)
+    assert "Removed." in out
 
 
-def test_repair_fork_keeps_pick_newest_winner_and_deletes_loser_chain(repo, capsys):
-    ref = "refs/heads/main"
-    plant(repo, ref, "a" * 40)
-    plant(repo, ref, "b" * 40, base="a" * 40)
-    age_object(repo, repo.key(ref, f"{'a' * 40}-{'b' * 40}.bundle"), 30)
-    d = plant(repo, ref, "d" * 40)  # newest head: the winner clients already see
+def test_doctor_unheaded_ref_is_rendered_and_repaired(
+    repo: gcs.Repo, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ref = "refs/heads/allbad"
+    bad_key = repo.key(ref, f"{SHA_A}.bundle")
+    repo.bucket.blob(bad_key).upload_from_string(b"not-a-bundle")
 
-    cli.doctor(repo, repair=True, lock_ttl=60, clear_locks=False, deep=False)
-
-    assert [b.key for b in gcs.list_ref_bundles(repo, ref)] == [d]  # only the winner's chain stays
-    assert f"Kept fork winner {'d' * 12}" in capsys.readouterr().out
-    assert gcs.list_refs(repo) == {ref: "d" * 40}  # the head never moved
-
-
-def test_repair_deletes_covered_links_and_keeps_live_chain(repo, capsys):
-    ref = "refs/heads/main"
-    plant(repo, ref, "a" * 40)
-    ab = plant(repo, ref, "b" * 40, base="a" * 40)
-    plant(repo, ref, "b" * 40)  # a full of b: covers link a->b, but c extends the chain past it
-    c = plant(repo, ref, "c" * 40, base="b" * 40)  # uncovered link: the live chain, stays
-
-    cli.doctor(repo, repair=True, lock_ttl=60, clear_locks=False, deep=False)
-
-    remaining = sorted(b.key for b in gcs.list_ref_bundles(repo, ref))
-    assert remaining == sorted([c, repo.key(ref, f"{'b' * 40}.bundle")])  # full of b + live link
-    assert ab not in remaining  # the covered link went
-    assert "Deleted 2 garbage bundle(s)" in capsys.readouterr().out
-
-
-def test_repair_redundant_finishes_compaction(repo, capsys):
-    ref = "refs/heads/main"
-    plant(repo, ref, "a" * 40)
-    plant(repo, ref, "b" * 40, base="a" * 40)
-    plant(repo, ref, "c" * 40, base="b" * 40)
-    plant(repo, ref, "c" * 40)  # crashed compaction: full of the head, links not yet deleted
-
-    cli.doctor(repo, repair=True, lock_ttl=60, clear_locks=False, deep=False)
-
-    keys = [b.key.rpartition("/")[2] for b in gcs.list_ref_bundles(repo, ref)]
-    assert keys == [f"{'c' * 40}.bundle"]
-    assert "Finished the compaction: deleted 3 covered link(s)" in capsys.readouterr().out
-
-
-def test_repair_garbage_deletes_orphans(repo, capsys):
-    ref = "refs/heads/main"
-    plant(repo, ref, "a" * 40)
-    plant(repo, ref, "b" * 40, base="a" * 40)
-    orphan = plant(repo, ref, "b" * 40, base=ORPHAN)  # invisible to clients
-
-    cli.doctor(repo, repair=True, lock_ttl=60, clear_locks=False, deep=False)
-
-    assert orphan not in [b.key for b in gcs.list_ref_bundles(repo, ref)]
-    assert "Deleted 1 garbage bundle(s)" in capsys.readouterr().out
-
-
-def test_repair_gap_reports_unreachable_head_and_self_heal(repo, capsys):
-    ref = "refs/heads/main"
-    c = plant(repo, ref, "c" * 40, base=ORPHAN)  # base nothing provides: fetch fails mid-walk
-    junk = plant(repo, ref, "c" * 40, base="b" * 40)  # a broken sub-chain on no head's chain
-    d = plant(repo, ref, "d" * 40, base="c" * 40)  # the head, planted last: pick_newest's winner
-
-    cli.doctor(repo, repair=True, lock_ttl=60, clear_locks=False, deep=False)
-
-    keys = sorted(b.key for b in gcs.list_ref_bundles(repo, ref))
-    assert keys == sorted([c, d])  # the head's broken chain is kept (reported, not fixable)...
-    assert junk not in keys  # ...while the off-chain broken sub-chain went
-    out = capsys.readouterr().out
-    assert f"Head {'d' * 12} is unreachable (gap), not fixable; next push self-heals" in out
-    assert "Deleted 1 broken bundle(s); next push self-heals" in out
-
-
-def test_repair_skipped_on_lock_error(repo, capsys):
-    ref = "refs/heads/main"
-    plant(repo, ref, "a" * 40)
-    plant(repo, ref, "b" * 40, base="a" * 40)
-    orphan = plant(repo, ref, "b" * 40, base=ORPHAN)
-    gcs.acquire_lock(repo, ref, ttl=60)  # a fresh foreign lock blocks the repair
-
-    cli.doctor(repo, repair=True, lock_ttl=60, clear_locks=False, deep=False)
-
-    assert orphan in [b.key for b in gcs.list_ref_bundles(repo, ref)]  # nothing deleted
-    assert "Skipped: failed to acquire ref lock" in capsys.readouterr().out
-
-
-def test_repair_healthy_ref_is_untouched(repo, capsys):
-    ref = "refs/heads/main"
-    keys = [plant(repo, ref, "a" * 40), plant(repo, ref, "b" * 40, base="a" * 40)]
-    before = dict(repo.bucket.objects)
-
-    cli.doctor(repo, repair=True, lock_ttl=60, clear_locks=False, deep=False)
-
-    assert sorted(b.key for b in gcs.list_ref_bundles(repo, ref)) == sorted(keys)
-    assert repo.bucket.objects == before  # a healthy chain means zero object reads and writes
-    assert "All chains healthy." in capsys.readouterr().out
-
-
-def test_deep_clean_real_bundles_pass(repo, work_dir, capsys):
-    ref = "refs/heads/main"
-    shas, _ = upload_chain(repo, ref, work_dir, ["a", "b"])
-
-    cli.doctor(repo, repair=False, lock_ttl=60, clear_locks=False, deep=True)
+    cli.doctor(repo, repair=True, lock_ttl=60, clear_locks=False, deep=True)
 
     out = capsys.readouterr().out
-    assert f"  refs/heads/main -> {shas[-1][:12]} [chain: 1 full + 1 delta]" in out
-    assert "All chains healthy." in out and "DEEP MISMATCH" not in out
+    assert "No refs found. Repository appears empty." not in out
+    assert f"  {ref} -> (none) [chain: 0 fulls + 0 deltas]" in out
+    assert f"DEEP MISMATCH: {bad_key}" in out
+    assert "Deleted 1 garbage bundle(s); next push self-heals" in out
+    assert not _fake_bucket(repo).has_key(bad_key)
 
 
-def test_deep_flags_delta_whose_header_base_differs_from_key(repo, work_dir, capsys):
+def test_doctor_deep_flags_and_repairs_bad_bundle(
+    repo: gcs.Repo, work_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     ref = "refs/heads/main"
-    shas, _files = upload_chain(repo, ref, work_dir, ["a", "b", "c"])
-    # a delta a..c (header prerequisite a, tip c) planted under b-c's key: listing looks healthy,
-    # only the header cross-check sees the lie
+    shas, _ = upload_chain(repo, ref, work_dir, ["a", "b", "c"])
     wrong = make_bundle(work_dir, "wrong-base.bundle", f"{shas[0]}..main")
     key = repo.key(ref, f"{shas[1]}-{shas[2]}.bundle")
     repo.bucket.blob(key).upload_from_filename(str(wrong))
@@ -392,49 +325,38 @@ def test_deep_flags_delta_whose_header_base_differs_from_key(repo, work_dir, cap
 
     out = capsys.readouterr().out
     assert f"DEEP MISMATCH: {key} (prerequisite(s) ['{shas[0]}'] != base {shas[1][:12]}" in out
-    # the flagged bundle is garbage once, not twice: chain_health already folds deep mismatches
-    # into extra, so the report must not add the deep-mismatch count again
     assert f"GARBAGE: {ref} has 1 bundle(s) on no head's chain; --repair deletes them" in out
     remaining = sorted(b.key.rpartition("/")[2] for b in gcs.list_ref_bundles(repo, ref))
-    assert remaining == sorted([f"{shas[0]}.bundle", f"{shas[0]}-{shas[1]}.bundle"])  # live chain stays
+    assert remaining == sorted([f"{shas[0]}.bundle", f"{shas[0]}-{shas[1]}.bundle"])
 
 
-def test_deep_flags_full_whose_ref_sha_differs_from_key_tip(repo, work_dir, capsys):
+def test_doctor_healthy_ref_is_untouched(repo: gcs.Repo, capsys: pytest.CaptureFixture[str]) -> None:
+    bucket = _fake_bucket(repo)
     ref = "refs/heads/main"
-    shas, _ = upload_chain(repo, ref, work_dir, ["a"])
-    commit(work_dir, "other")  # main moves; its full names the new tip
-    other_full = make_bundle(work_dir, "other.bundle", "main")  # header names the new tip, key says shas[0]
-    key = repo.key(ref, f"{shas[0]}.bundle")
-    repo.bucket.blob(key).upload_from_filename(str(other_full))
+    keys = [plant(repo, ref, SHA_A), plant(repo, ref, SHA_B, base=SHA_A)]
+    before = bucket.keys()
+    bucket.clear_records()
 
-    cli.doctor(repo, repair=True, lock_ttl=60, clear_locks=False, deep=True)
+    cli.doctor(repo, repair=True, lock_ttl=60, clear_locks=False, deep=False)
 
-    out = capsys.readouterr().out
-    assert f"DEEP MISMATCH: {key}" in out and f"don't name tip {shas[0][:12]}" in out
-    assert key not in [b.key for b in gcs.list_ref_bundles(repo, ref)]  # repair deleted it
-    assert "Deleted 1 garbage bundle(s); next push self-heals" in out  # nothing valid remains
-
-
-def test_deep_never_compares_the_ref_name(repo, work_dir, capsys):
-    _, files = upload_chain(repo, "refs/heads/main", work_dir, ["a"])  # header says refs/heads/main
-    # the same bundle content under another ref: a cosmetic name difference must not be flagged
-    key = repo.key("refs/heads/feature", next(iter(files)))
-    repo.bucket.blob(key).upload_from_filename(str(next(iter(files.values()))))
-
-    cli.doctor(repo, repair=False, lock_ttl=60, clear_locks=False, deep=True)
-
+    assert sorted(b.key for b in gcs.list_ref_bundles(repo, ref)) == sorted(keys)
+    assert bucket.keys() == before
+    assert bucket.uploads == []
+    assert bucket.deletes == []
+    assert bucket.downloads == []
+    assert [k for k, _s, _e in bucket.range_reads if k.endswith(".bundle")] == []
     assert "All chains healthy." in capsys.readouterr().out
 
 
-def test_doctor_flags_are_repair_and_deep():
+def test_doctor_flags_are_repair_and_deep() -> None:
     args = cli.create_parser().parse_args(["-v", "doctor", "gcs://b/p", "--repair", "--deep", "--clear-locks"])
     assert args.verbose and args.repair and args.deep and args.clear_locks
     assert args.lock_ttl is None
-    with pytest.raises(SystemExit):  # --delete-bundle is gone: clean break (spec §11)
+    with pytest.raises(SystemExit):
         cli.create_parser().parse_args(["doctor", "gcs://b/p", "--delete-bundle"])
 
 
-def test_cli_rejects_non_positive_lock_ttl():
+def test_cli_rejects_non_positive_lock_ttl() -> None:
     for cmd in [
         ["doctor", "gcs://b/p", "--lock-ttl", "0"],
         ["doctor", "gcs://b/p", "--lock-ttl", "-10"],
@@ -445,25 +367,79 @@ def test_cli_rejects_non_positive_lock_ttl():
             cli.create_parser().parse_args(cmd)
 
 
-def test_delete_branch_removes_whole_chain(repo):
-    ref = "refs/heads/x"
-    plant(repo, ref, "a" * 40)
-    plant(repo, ref, "b" * 40, base="a" * 40)
-    plant(repo, ref, "c" * 40, base="b" * 40)
-    gcs.set_head(repo, ref)
-
-    cli.delete_branch(repo, ref, lock_ttl=60)
-
-    assert gcs.list_all_bundles(repo) == {}
-    assert gcs.get_head(repo) is None  # deleting the ref HEAD points at also clears HEAD
-
-
-def test_delete_branch_refuses_protected(repo):
-    ref = "refs/heads/main"
-    key = plant(repo, ref, "a" * 40)
-    gcs.protect_ref(repo, ref)
-
+def test_branch_name_rejects_refs_prefix() -> None:
+    assert cli.branch_name("main") == "main"
+    assert cli.branch_name("feature/foo") == "feature/foo"
+    for invalid in ["refs/heads/main", "refs/tags/v1", "refs/foo"]:
+        with pytest.raises(argparse.ArgumentTypeError, match="invalid branch name"):
+            cli.branch_name(invalid)
     with pytest.raises(SystemExit):
-        cli.delete_branch(repo, ref, lock_ttl=60)
+        cli.create_parser().parse_args(["protect", "gcs://b/p", "refs/heads/main"])
 
-    assert key in [b.key for b in gcs.list_ref_bundles(repo, ref)]  # nothing deleted
+
+def test_main_validates_ttl_before_repo_factory(monkeypatch: pytest.MonkeyPatch, work_dir: Path) -> None:
+    monkeypatch.setenv("GIT_REMOTE_GCS_LOCK_TTL", "not-an-int")
+    called = False
+
+    def fail_factory(_uri: str) -> gcs.Repo:
+        nonlocal called
+        called = True
+        raise AssertionError("repo_factory must not be called before TTL validation")
+
+    local = LocalGit(work_dir)
+    for argv in [
+        ["doctor", "gcs://b/p"],
+        ["compact", "gcs://b/p"],
+        ["delete-branch", "gcs://b/p", "-b", "main"],
+    ]:
+        with pytest.raises(SystemExit) as exc_info:
+            cli.main(argv, repo_factory=fail_factory, git_repo=local)
+        assert isinstance(exc_info.value.code, str)
+        assert exc_info.value.code.startswith("Error: ")
+        assert not called
+
+
+def test_main_dispatch_and_uniform_error_prefix(
+    repo: gcs.Repo, work_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    local = LocalGit(work_dir)
+
+    def factory(_uri: str) -> gcs.Repo:
+        return repo
+
+    plant(repo, "refs/heads/main", SHA_A)
+    plant(repo, "refs/heads/x", SHA_B)
+    gcs.set_head(repo, "refs/heads/x")
+
+    # protect & unprotect
+    cli.main(["protect", "gcs://b/p", "main"], repo_factory=factory, git_repo=local)
+    assert gcs.is_protected(repo, "refs/heads/main")
+    assert "Protected branch: main" in capsys.readouterr().out
+
+    # delete-branch on protected -> uniform "Error: " exit
+    with pytest.raises(SystemExit) as exc_prot:
+        cli.main(["delete-branch", "gcs://b/p", "-b", "main"], repo_factory=factory, git_repo=local)
+    assert isinstance(exc_prot.value.code, str)
+    assert exc_prot.value.code.startswith("Error: ")
+    assert "protected" in exc_prot.value.code
+
+    cli.main(["unprotect", "gcs://b/p", "main"], repo_factory=factory, git_repo=local)
+    assert not gcs.is_protected(repo, "refs/heads/main")
+    assert "Unprotected branch: main" in capsys.readouterr().out
+
+    # delete-branch on missing -> uniform "Error: " exit
+    with pytest.raises(SystemExit) as exc_miss:
+        cli.main(["delete-branch", "gcs://b/p", "-b", "missing"], repo_factory=factory, git_repo=local)
+    assert isinstance(exc_miss.value.code, str)
+    assert exc_miss.value.code.startswith("Error: ")
+    assert "not found" in exc_miss.value.code
+
+    # delete-branch on existing branch clears chain and HEAD
+    cli.main(["delete-branch", "gcs://b/p", "-b", "x"], repo_factory=factory, git_repo=local)
+    assert "Deleted branch: x" in capsys.readouterr().out
+    assert gcs.list_ref_bundles(repo, "refs/heads/x") == []
+    assert gcs.get_head(repo) is None
+
+    # doctor dispatch
+    cli.main(["doctor", "gcs://b/p"], repo_factory=factory, git_repo=local)
+    assert "Analyzing repository at gcs://b/p" in capsys.readouterr().out
